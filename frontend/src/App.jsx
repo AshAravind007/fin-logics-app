@@ -28,13 +28,11 @@ import {
 
 const API_BASE = "https://fin-logics-app.onrender.com/api";
 
-// Clean multi-user demo registry (you can add more users here or wire to FastAPI later)
 const USERS = {
   aravind: { name: "Aravind Sharma", role: "Portfolio Lead", pass: "finlogics" },
   guest: { name: "Client Access", role: "Viewer", pass: "client123" },
 };
 
-// Editorial wording map (removes raw A_Green / B_Blue / D_Red labels from UI)
 const GRADE_LABELS = {
   A_Green: "Core Compounder",
   B_Blue: "Growth Watch",
@@ -87,15 +85,21 @@ const GUIDE_ITEMS = [
   },
 ];
 
-// Modern geometric Fin-Logics Logo:
-// Represents structured financial logic (vertical pillar + horizontal grid) + upward compounding vector.
+// Concept A: The Logic Gate F
 function FinLogicsLogo({ size = 28 }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 36 36"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      aria-label="Fin-Logics logo"
+    >
       <rect width="36" height="36" rx="10" fill="var(--ink)" />
-      <path d="M10.5 25.5V11.5C10.5 10.6716 11.1716 10 12 10H24" stroke="var(--bg)" strokeWidth="2.8" strokeLinecap="round" />
-      <path d="M10.5 18H19" stroke="var(--bg)" strokeWidth="2.8" strokeLinecap="round" />
-      <path d="M17.5 25L25.5 17M25.5 17H20.5M25.5 17V22" stroke="var(--accent)" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M10.5 11.5H23.5L20.5 15.5H10.5V11.5Z" fill="var(--bg)" />
+      <path d="M10.5 18.5H19L16 22.5H14.5V26H10.5V18.5Z" fill="var(--bg)" opacity="0.92" />
+      <circle cx="24.5" cy="21" r="3" fill="var(--accent)" />
     </svg>
   );
 }
@@ -119,9 +123,21 @@ export default function App() {
   const [usList, setUsList] = useState([]);
   const [uploading, setUploading] = useState(false);
 
-  // Interactive cross-filter state for Audit (click KPI widget or Donut slice)
+  // Interactive cross-filter state for Audit
   const [selectedSector, setSelectedSector] = useState(null);
   const [selectedGrade, setSelectedGrade] = useState(null);
+
+  // Guest timer & preview limits
+  const isGuest = user?.username === "guest";
+  const [guestSecondsLeft, setGuestSecondsLeft] = useState(null);
+  const [sessionExpiredMsg, setSessionExpiredMsg] = useState("");
+  const [guestFcList, setGuestFcList] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem("fl-guest-fc") || "[]");
+    } catch {
+      return [];
+    }
+  });
 
   // Forecast Lab state
   const [market, setMarket] = useState("IN");
@@ -134,6 +150,33 @@ export default function App() {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("fl-theme", theme);
   }, [theme]);
+
+  // 2-minute live countdown & auto-kickout for guest sessions
+  useEffect(() => {
+    if (!user || user.username !== "guest") {
+      setGuestSecondsLeft(null);
+      return;
+    }
+
+    const updateTimer = () => {
+      const expiresAt = Number(localStorage.getItem("fl-guest-expires") || 0);
+      const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+      setGuestSecondsLeft(remaining);
+
+      if (remaining <= 0) {
+        localStorage.removeItem("fl-user");
+        localStorage.removeItem("fl-guest-expires");
+        localStorage.removeItem("fl-guest-fc");
+        setUser(null);
+        setGuestFcList([]);
+        setSessionExpiredMsg("Your 2-minute guest preview has ended. Sign in as Portfolio Lead for full access.");
+      }
+    };
+
+    updateTimer();
+    const id = setInterval(updateTimer, 1000);
+    return () => clearInterval(id);
+  }, [user]);
 
   useEffect(() => {
     if (!user) return;
@@ -164,6 +207,12 @@ export default function App() {
     });
   }, [audit, selectedSector, selectedGrade]);
 
+  const isForecastLocked =
+    isGuest &&
+    forecast &&
+    !guestFcList.includes(String(forecast.ticker).toUpperCase()) &&
+    guestFcList.length >= 2;
+
   const runForecast = async (targetMarket = market, targetSym = symbol) => {
     if (!targetSym.trim()) return;
     setFcLoading(true);
@@ -173,6 +222,16 @@ export default function App() {
       if (!res.ok) throw new Error(`Could not load data for ${targetSym}`);
       const data = await res.json();
       setForecast(data);
+
+      if (isGuest) {
+        const key = String(data.ticker).toUpperCase();
+        setGuestFcList((prev) => {
+          if (prev.includes(key) || prev.length >= 2) return prev;
+          const next = [...prev, key];
+          localStorage.setItem("fl-guest-fc", JSON.stringify(next));
+          return next;
+        });
+      }
     } catch (err) {
       setFcError(err.message);
       setForecast(null);
@@ -214,15 +273,28 @@ export default function App() {
 
   const handleLogout = () => {
     localStorage.removeItem("fl-user");
+    localStorage.removeItem("fl-guest-expires");
+    localStorage.removeItem("fl-guest-fc");
     setUser(null);
+    setGuestFcList([]);
+    setSessionExpiredMsg("");
   };
 
   if (!user) {
     return (
       <LoginScreen
         theme={theme}
+        notice={sessionExpiredMsg}
         onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
         onLogin={(loggedInUser) => {
+          setSessionExpiredMsg("");
+          if (loggedInUser.username === "guest") {
+            localStorage.setItem("fl-guest-expires", String(Date.now() + 2 * 60 * 1000));
+            localStorage.removeItem("fl-guest-fc");
+            setGuestFcList([]);
+          } else {
+            localStorage.removeItem("fl-guest-expires");
+          }
           localStorage.setItem("fl-user", JSON.stringify(loggedInUser));
           setUser(loggedInUser);
         }}
@@ -261,6 +333,24 @@ export default function App() {
                 </button>
               ))}
             </div>
+
+            {/* Guest Live Countdown Timer */}
+            {isGuest && guestSecondsLeft !== null && (
+              <div
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full fl-pill-bar text-xs font-semibold tabular-nums whitespace-nowrap"
+                style={{
+                  color: guestSecondsLeft <= 30 ? "var(--accent)" : "var(--ink)",
+                  borderColor: guestSecondsLeft <= 30 ? "var(--accent)" : undefined,
+                }}
+              >
+                <span
+                  className="w-1.5 h-1.5 rounded-full animate-pulse"
+                  style={{ background: guestSecondsLeft <= 30 ? "var(--accent)" : "#10b981" }}
+                />
+                {String(Math.floor(guestSecondsLeft / 60)).padStart(2, "0")}:
+                {String(guestSecondsLeft % 60).padStart(2, "0")}
+              </div>
+            )}
 
             {/* Metric Guide Button */}
             <button
@@ -354,7 +444,6 @@ export default function App() {
                 </div>
               ) : (
                 <>
-                  {/* Clickable KPI Widgets */}
                   <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
                     <KpiCard
                       label="Portfolio Value"
@@ -386,7 +475,6 @@ export default function App() {
                     />
                   </div>
 
-                  {/* Active Filter Pill Bar */}
                   {(selectedSector || selectedGrade) && (
                     <div className="flex flex-wrap items-center gap-2 mb-5 text-xs">
                       <span style={{ color: "var(--ink-muted)" }}>Filtered by:</span>
@@ -420,7 +508,6 @@ export default function App() {
                   )}
 
                   <div className="grid lg:grid-cols-2 gap-6 mb-8">
-                    {/* Interactive Donut Chart (no focus box) */}
                     <div className="fl-card rounded-3xl p-6">
                       <div className="flex items-center justify-between mb-4">
                         <h3 className="text-sm font-semibold">Sector Exposure (₹)</h3>
@@ -464,7 +551,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Holdings Snapshot Table (reacts to widget & chart clicks) */}
                     <div className="fl-card rounded-3xl p-6 overflow-auto max-h-80">
                       <h3 className="text-sm font-semibold mb-4 flex items-center justify-between">
                         <span className="inline-flex items-center gap-2">
@@ -515,7 +601,11 @@ export default function App() {
                           ))}
                           {filteredHoldings.length === 0 && (
                             <tr>
-                              <td colSpan={viewMode === "full" ? 5 : 4} className="py-8 text-center" style={{ color: "var(--ink-muted)" }}>
+                              <td
+                                colSpan={viewMode === "full" ? 5 : 4}
+                                className="py-8 text-center"
+                                style={{ color: "var(--ink-muted)" }}
+                              >
                                 No holdings match the selected filter.
                               </td>
                             </tr>
@@ -565,7 +655,15 @@ export default function App() {
                   </thead>
                   <tbody>
                     {shortlist.map((row, idx) => (
-                      <tr key={idx} style={{ borderBottom: "1px solid var(--border)" }}>
+                      <tr
+                        key={idx}
+                        style={{
+                          borderBottom: "1px solid var(--border)",
+                          filter: isGuest && idx >= 2 ? "blur(5px)" : "none",
+                          userSelect: isGuest && idx >= 2 ? "none" : "auto",
+                          pointerEvents: isGuest && idx >= 2 ? "none" : "auto",
+                        }}
+                      >
                         <td className="px-6 py-4 font-semibold" style={{ color: "var(--accent)" }}>
                           {row.Conviction_Score}
                         </td>
@@ -610,6 +708,19 @@ export default function App() {
                     ))}
                   </tbody>
                 </table>
+                {isGuest && shortlist.length > 2 && (
+                  <div
+                    className="px-6 py-4 flex items-center justify-between gap-4 text-xs"
+                    style={{ background: "var(--surface-muted)", borderTop: "1px solid var(--border)" }}
+                  >
+                    <span style={{ color: "var(--ink-muted)" }}>
+                      Showing 2 of {shortlist.length} ranked opportunities in Guest Preview.
+                    </span>
+                    <button onClick={handleLogout} className="px-4 py-1.5 rounded-full fl-pill-active font-semibold">
+                      Unlock All
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -659,107 +770,132 @@ export default function App() {
               )}
 
               {forecast && (
-                <>
-                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-                    <KpiCard label="Price" value={`${forecast.currency}${forecast.price.toLocaleString()}`} />
-                    <KpiCard label="Confluence" value={`${forecast.confluence} / 100`} accent />
-                    <KpiCard label="Stop-Loss (2×ATR)" value={`${forecast.currency}${forecast.stopLoss.toLocaleString()}`} />
-                    <KpiCard label="RSI (14)" value={forecast.rsi} />
-                  </div>
+                <div className="relative">
+                  <div
+                    style={{
+                      filter: isForecastLocked ? "blur(7px)" : "none",
+                      pointerEvents: isForecastLocked ? "none" : "auto",
+                    }}
+                  >
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+                      <KpiCard label="Price" value={`${forecast.currency}${forecast.price.toLocaleString()}`} />
+                      <KpiCard label="Confluence" value={`${forecast.confluence} / 100`} accent />
+                      <KpiCard label="Stop-Loss (2×ATR)" value={`${forecast.currency}${forecast.stopLoss.toLocaleString()}`} />
+                      <KpiCard label="RSI (14)" value={forecast.rsi} />
+                    </div>
 
-                  <div className="fl-card rounded-2xl p-5 mb-6" style={{ borderLeft: "4px solid var(--accent)" }}>
-                    <p className="text-sm font-semibold mb-1">Insight — {forecast.ticker}</p>
-                    <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
-                      Strength: {forecast.strengths.join(" • ")}
-                    </p>
-                    <p className="text-xs mt-1" style={{ color: "var(--ink-muted)" }}>
-                      Risk: {forecast.risks.join(" • ")}
-                    </p>
-                  </div>
+                    <div className="fl-card rounded-2xl p-5 mb-6" style={{ borderLeft: "4px solid var(--accent)" }}>
+                      <p className="text-sm font-semibold mb-1">Insight — {forecast.ticker}</p>
+                      <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                        Strength: {forecast.strengths.join(" • ")}
+                      </p>
+                      <p className="text-xs mt-1" style={{ color: "var(--ink-muted)" }}>
+                        Risk: {forecast.risks.join(" • ")}
+                      </p>
+                    </div>
 
-                  <div className="fl-card rounded-3xl p-6 mb-6">
-                    <h3 className="text-sm font-semibold mb-4">Trend Structure (Close vs 50 & 200 DMA)</h3>
-                    <div className="h-64">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <AreaChart data={forecast.series}>
-                          <XAxis dataKey="date" hide />
-                          <YAxis domain={["auto", "auto"]} stroke="var(--chart-grid)" fontSize={11} />
-                          <Tooltip contentStyle={tooltipStyle} />
-                          <Area
-                            type="monotone"
-                            dataKey="close"
-                            stroke="var(--chart-line)"
-                            fill="var(--chart-fill)"
-                            strokeWidth={2}
-                          />
-                          <Area type="monotone" dataKey="dma50" stroke="var(--accent)" fill="none" strokeWidth={1.6} />
-                          <Area type="monotone" dataKey="dma200" stroke="var(--ink-muted)" fill="none" strokeDasharray="4 4" />
-                        </AreaChart>
-                      </ResponsiveContainer>
+                    <div className="fl-card rounded-3xl p-6 mb-6">
+                      <h3 className="text-sm font-semibold mb-4">Trend Structure (Close vs 50 & 200 DMA)</h3>
+                      <div className="h-64">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <AreaChart data={forecast.series}>
+                            <XAxis dataKey="date" hide />
+                            <YAxis domain={["auto", "auto"]} stroke="var(--chart-grid)" fontSize={11} />
+                            <Tooltip contentStyle={tooltipStyle} />
+                            <Area
+                              type="monotone"
+                              dataKey="close"
+                              stroke="var(--chart-line)"
+                              fill="var(--chart-fill)"
+                              strokeWidth={2}
+                            />
+                            <Area type="monotone" dataKey="dma50" stroke="var(--accent)" fill="none" strokeWidth={1.6} />
+                            <Area type="monotone" dataKey="dma200" stroke="var(--ink-muted)" fill="none" strokeDasharray="4 4" />
+                          </AreaChart>
+                        </ResponsiveContainer>
+                      </div>
+                    </div>
+
+                    <div className="fl-card rounded-3xl overflow-hidden">
+                      <table className="w-full text-sm">
+                        <thead>
+                          <tr
+                            className="text-[11px] uppercase tracking-wider text-left"
+                            style={{
+                              color: "var(--ink-muted)",
+                              background: "var(--surface-muted)",
+                              borderBottom: "1px solid var(--border)",
+                            }}
+                          >
+                            <th className="px-6 py-3.5 font-medium">Horizon</th>
+                            <th className="px-6 py-3.5 font-medium">Bear (P15)</th>
+                            <th className="px-6 py-3.5 font-medium">Base (P50)</th>
+                            <th className="px-6 py-3.5 font-medium">Bull (P85)</th>
+                            <th className="px-6 py-3.5 font-medium">Expected %</th>
+                            <th className="px-6 py-3.5 text-right font-medium">Prob. Positive</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {forecast.horizons.map((h) => (
+                            <tr key={h.horizon} style={{ borderBottom: "1px solid var(--border)" }}>
+                              <td className="px-6 py-3.5 font-semibold">{h.horizon}</td>
+                              <td className="px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
+                                {forecast.currency}
+                                {h.bear}
+                              </td>
+                              <td className="px-6 py-3.5 font-semibold">
+                                {forecast.currency}
+                                {h.base}
+                              </td>
+                              <td className="px-6 py-3.5" style={{ color: "var(--ink-secondary)" }}>
+                                {forecast.currency}
+                                {h.bull}
+                              </td>
+                              <td
+                                className="px-6 py-3.5 font-medium"
+                                style={{ color: h.expectedPct >= 0 ? "#10b981" : "var(--accent)" }}
+                              >
+                                {h.expectedPct}%
+                              </td>
+                              <td className="px-6 py-3.5 text-right font-semibold">{h.probPositive}%</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
                   </div>
-
-                  <div className="fl-card rounded-3xl overflow-hidden">
-                    <table className="w-full text-sm">
-                      <thead>
-                        <tr
-                          className="text-[11px] uppercase tracking-wider text-left"
-                          style={{
-                            color: "var(--ink-muted)",
-                            background: "var(--surface-muted)",
-                            borderBottom: "1px solid var(--border)",
-                          }}
-                        >
-                          <th className="px-6 py-3.5 font-medium">Horizon</th>
-                          <th className="px-6 py-3.5 font-medium">Bear (P15)</th>
-                          <th className="px-6 py-3.5 font-medium">Base (P50)</th>
-                          <th className="px-6 py-3.5 font-medium">Bull (P85)</th>
-                          <th className="px-6 py-3.5 font-medium">Expected %</th>
-                          <th className="px-6 py-3.5 text-right font-medium">Prob. Positive</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {forecast.horizons.map((h) => (
-                          <tr key={h.horizon} style={{ borderBottom: "1px solid var(--border)" }}>
-                            <td className="px-6 py-3.5 font-semibold">{h.horizon}</td>
-                            <td className="px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
-                              {forecast.currency}
-                              {h.bear}
-                            </td>
-                            <td className="px-6 py-3.5 font-semibold">
-                              {forecast.currency}
-                              {h.base}
-                            </td>
-                            <td className="px-6 py-3.5" style={{ color: "var(--ink-secondary)" }}>
-                              {forecast.currency}
-                              {h.bull}
-                            </td>
-                            <td
-                              className="px-6 py-3.5 font-medium"
-                              style={{ color: h.expectedPct >= 0 ? "#10b981" : "var(--accent)" }}
-                            >
-                              {h.expectedPct}%
-                            </td>
-                            <td className="px-6 py-3.5 text-right font-semibold">{h.probPositive}%</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </>
+                  {isForecastLocked && (
+                    <GuestLockOverlay
+                      title="2 Free Forecasts Used"
+                      subtitle="Guest preview allows 2 live Monte Carlo forecasts. Sign in for unlimited India & US analysis."
+                      onSignIn={handleLogout}
+                    />
+                  )}
+                </div>
               )}
             </div>
           )}
 
           {/* CORE PICKS & US WATCHLIST */}
           {(page === "india" || page === "us") && (
-            <ScreenerView
-              title={page === "india" ? "Core Picks Screener" : "US Watchlist"}
-              rows={page === "india" ? indiaList : usList}
-              market={page === "india" ? "IN" : "US"}
-              viewMode={viewMode}
-              onForecast={jumpToForecast}
-            />
+            <div className="relative">
+              <div style={{ filter: isGuest ? "blur(6px)" : "none", pointerEvents: isGuest ? "none" : "auto" }}>
+                <ScreenerView
+                  title={page === "india" ? "Core Picks Screener" : "US Watchlist"}
+                  rows={page === "india" ? indiaList : usList}
+                  market={page === "india" ? "IN" : "US"}
+                  viewMode={viewMode}
+                  onForecast={jumpToForecast}
+                />
+              </div>
+              {isGuest && (
+                <GuestLockOverlay
+                  title={page === "india" ? "Core Picks Locked" : "US Watchlist Locked"}
+                  subtitle="Full equity screeners and conviction zones are available to Portfolio Lead accounts."
+                  onSignIn={handleLogout}
+                />
+              )}
+            </div>
           )}
         </div>
       </main>
@@ -768,7 +904,10 @@ export default function App() {
       {showGuide && (
         <div className="fixed inset-0 z-[100] flex justify-end">
           <div className="absolute inset-0 bg-black/30 backdrop-blur-sm" onClick={() => setShowGuide(false)} />
-          <div className="relative w-full max-w-md h-full p-6 overflow-y-auto fl-card border-l" style={{ background: "var(--surface-solid)" }}>
+          <div
+            className="relative w-full max-w-md h-full p-6 overflow-y-auto fl-card border-l"
+            style={{ background: "var(--surface-solid)" }}
+          >
             <div className="flex items-center justify-between mb-6">
               <div className="flex items-center gap-2.5">
                 <FinLogicsLogo size={24} />
@@ -786,7 +925,11 @@ export default function App() {
             </p>
             <div className="space-y-4">
               {GUIDE_ITEMS.map((item) => (
-                <div key={item.term} className="p-4 rounded-2xl" style={{ background: "var(--surface-muted)", border: "1px solid var(--border)" }}>
+                <div
+                  key={item.term}
+                  className="p-4 rounded-2xl"
+                  style={{ background: "var(--surface-muted)", border: "1px solid var(--border)" }}
+                >
                   <div className="text-sm font-semibold mb-1" style={{ color: "var(--ink)" }}>
                     {item.term}
                   </div>
@@ -803,7 +946,33 @@ export default function App() {
   );
 }
 
-function LoginScreen({ theme, onToggleTheme, onLogin }) {
+function GuestLockOverlay({ title, subtitle, onSignIn }) {
+  return (
+    <div
+      className="absolute inset-0 z-20 flex flex-col items-center justify-center p-6 text-center rounded-3xl"
+      style={{
+        background: "color-mix(in srgb, var(--bg) 55%, transparent)",
+        backdropFilter: "blur(6px)",
+        WebkitBackdropFilter: "blur(6px)",
+      }}
+    >
+      <div className="px-6 py-5 rounded-3xl fl-card max-w-xs" style={{ background: "var(--surface-solid)" }}>
+        <div className="text-xs font-semibold uppercase tracking-wider mb-1" style={{ color: "var(--accent)" }}>
+          Guest Preview
+        </div>
+        <h3 className="text-base font-semibold">{title}</h3>
+        <p className="text-xs mt-1 mb-4" style={{ color: "var(--ink-muted)" }}>
+          {subtitle}
+        </p>
+        <button onClick={onSignIn} className="px-5 py-2 rounded-full fl-pill-active text-xs font-semibold hover:opacity-90">
+          Sign in for full access
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function LoginScreen({ theme, notice, onToggleTheme, onLogin }) {
   const [username, setUsername] = useState("aravind");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -842,6 +1011,19 @@ function LoginScreen({ theme, onToggleTheme, onLogin }) {
             {theme === "light" ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
           </button>
         </div>
+
+        {notice && (
+          <div
+            className="mb-4 px-3.5 py-2.5 rounded-2xl text-xs"
+            style={{
+              background: "color-mix(in srgb, var(--accent) 10%, transparent)",
+              color: "var(--accent)",
+              border: "1px solid color-mix(in srgb, var(--accent) 25%, transparent)",
+            }}
+          >
+            {notice}
+          </div>
+        )}
 
         <form onSubmit={submit} className="space-y-4">
           <div>
