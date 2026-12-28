@@ -1,6 +1,7 @@
 import io
 import math
 import tempfile
+import traceback
 from pathlib import Path
 from typing import List, Optional
 
@@ -31,14 +32,38 @@ forecast_cache = TTLCache(maxsize=128, ttl=600)
 FALLBACK_GOLD_RATES = {"24K": 12726, "22K": 11665, "18K": 9545}
 
 
+def _safe_clean_value(v):
+    if v is None:
+        return None
+    if isinstance(v, (float, np.floating)):
+        if math.isnan(v) or math.isinf(v):
+            return None
+        return float(v)
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    if isinstance(v, (np.bool_,)):
+        return bool(v)
+    return v
+
+
 def _load_csv_records(filename: str):
     path = BASE_DIR / filename
     if not path.exists():
         return []
-    df = pd.read_csv(path)
+    df = None
+    for enc in ("utf-8-sig", "utf-8", "latin1"):
+        try:
+            df = pd.read_csv(path, encoding=enc)
+            break
+        except Exception:
+            continue
+    if df is None:
+        return []
+
+    df.columns = [str(c).strip() for c in df.columns]
     df = df.replace([np.inf, -np.inf], np.nan)
-    df = df.where(pd.notnull(df), None)
-    return df.to_dict(orient="records")
+    records = df.to_dict(orient="records")
+    return [{k: _safe_clean_value(v) for k, v in row.items()} for row in records]
 
 
 @app.get("/api/health")
@@ -46,35 +71,61 @@ async def health():
     return {"status": "ok"}
 
 
+@app.get("/api/debug")
+async def debug_files():
+    out = {"base_dir": str(BASE_DIR), "files": {}}
+    for fname in ("ranked_shortlist.csv", "paisa_master_data_CLEAN.csv"):
+        p = BASE_DIR / fname
+        if p.exists():
+            try:
+                rows = _load_csv_records(fname)
+                out["files"][fname] = {
+                    "exists": True,
+                    "rows": len(rows),
+                    "columns": list(rows[0].keys()) if rows else [],
+                }
+            except Exception as e:
+                out["files"][fname] = {"exists": True, "error": str(e)}
+        else:
+            out["files"][fname] = {"exists": False}
+    return out
+
+
 # --- RANKED SHORTLIST ---
 @app.get("/api/shortlist")
 async def get_shortlist():
-    return _load_csv_records("ranked_shortlist.csv")
+    try:
+        return _load_csv_records("ranked_shortlist.csv")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Shortlist error: {str(e)} | {traceback.format_exc()[-300:]}")
 
 
 # --- CORE PICKS (IN) & US WATCHLIST (US) ---
 @app.get("/api/screener/{market}")
 async def get_screener(market: str):
-    m = market.strip().upper()
-    rows = _load_csv_records("paisa_master_data_CLEAN.csv")
-    if not rows:
-        return []
+    try:
+        m = market.strip().upper()
+        rows = _load_csv_records("paisa_master_data_CLEAN.csv")
+        if not rows:
+            return []
 
-    filtered = []
-    for r in rows:
-        mkt_val = str(r.get("Market") or r.get("Country") or r.get("Exchange") or "").upper()
-        sym_val = str(r.get("Symbol") or r.get("Sym_Clean") or r.get("NSE_Sym") or "").upper()
-        if not mkt_val:
-            if m == "IN":
+        filtered = []
+        for r in rows:
+            mkt_val = str(r.get("Market") or r.get("Country") or r.get("Exchange") or "").upper()
+            sym_val = str(r.get("Symbol") or r.get("Sym_Clean") or r.get("NSE_Sym") or "").upper()
+            if not mkt_val:
+                if m == "IN":
+                    filtered.append(r)
+                elif m == "US" and any(x in sym_val for x in ["NASDAQ", "NYSE", "AMEX"]):
+                    filtered.append(r)
+            elif m == "IN" and any(x in mkt_val for x in ["IN", "NSE", "BSE", "INDIA"]):
                 filtered.append(r)
-            elif m == "US" and any(x in sym_val for x in ["NASDAQ", "NYSE", "AMEX"]):
+            elif m == "US" and any(x in mkt_val for x in ["US", "NASDAQ", "NYSE"]):
                 filtered.append(r)
-        elif m == "IN" and any(x in mkt_val for x in ["IN", "NSE", "BSE", "INDIA"]):
-            filtered.append(r)
-        elif m == "US" and any(x in mkt_val for x in ["US", "NASDAQ", "NYSE"]):
-            filtered.append(r)
 
-    return filtered if filtered else rows
+        return filtered if filtered else rows
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Screener error: {str(e)} | {traceback.format_exc()[-300:]}")
 
 
 # --- LIVE DAILY GOLD RATES (INR/GRAM) ---
