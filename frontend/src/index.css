@@ -194,3 +194,99 @@ button {
   gap: 14px;
   animation: flSplashLogo 1.5s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
+
+/* --- Render-inspired Smooth Tab Animations --- */
+@keyframes flTabEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.992);
+    filter: blur(2px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    filter: blur(0);
+  }
+}
+
+.page-transition {
+  animation: flTabEnter 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* --- Subtle Hover Glow on Widgets / Cards --- */
+.fl-card {
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.22s ease,
+    box-shadow 0.22s ease,
+    background-color 0.22s ease;
+}
+
+.fl-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+  box-shadow: 0 12px 30px -14px rgba(0, 0, 0, 0.14);
+}
+
+button.fl-card:hover {
+  transform: translateY(-2px);
+}
+
+/* --- Nav Pills & Subtle Button Hovers --- */
+.fl-tab-btn {
+  transition: background-color 0.2s ease, color 0.2s ease, transform 0.18s ease, box-shadow 0.2s ease;
+}
+
+.fl-tab-btn:not(.fl-pill-active):hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  color: var(--ink);
+}
+
+.fl-pill-bar {
+  transition: border-color 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.fl-select-trigger:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--surface-solid) 95%, var(--accent) 5%) !important;
+}
+
+/* --- Custom Rounded Dropdown Menu & Options --- */
+@keyframes flDropdownIn {
+  0% {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.fl-dropdown-menu {
+  animation: flDropdownIn 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
+  backdrop-filter: blur(12px);
+}
+
+.fl-dropdown-option {
+  color: var(--ink);
+  transition: background-color 0.15s ease, color 0.15s ease, padding-left 0.15s ease;
+}
+
+.fl-dropdown-option:hover {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--ink);
+  padding-left: 1.05rem;
+}
+
+.fl-dropdown-option-active {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  font-weight: 600;
+}
+
+/* --- Table Row Subtle Hover --- */
+tbody tr {
+  transition: background-color 0.16s ease;
+}
+
+tbody tr:hover {
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}

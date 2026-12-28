@@ -10,11 +10,14 @@ import {
 import { doc, onSnapshot, setDoc } from "firebase/firestore";
 import { auth, db, googleProvider } from "./firebase";
 import TaxAndCasLab from "./TaxAndCasLab";
+import CustomSelect from "./CustomSelect";
 import {
   Activity,
+  ArrowLeft,
   ArrowRight,
   BarChart3,
   BookOpen,
+  Compass,
   Globe,
   Layers,
   LogOut,
@@ -46,13 +49,6 @@ import {
 
 const API_BASE = "https://fin-logics-app.onrender.com/api";
 
-const GRADE_LABELS = {
-  A_Green: "Core Compounder",
-  B_Blue: "Growth Watch",
-  C_Yellow: "Hold / Neutral",
-  D_Red: "Review Exit",
-};
-
 const ASSET_CATEGORIES = ["Gold", "Stock", "PF / EPF", "FD", "Cash / Savings", "Land / Property", "Other"];
 const FAMILY_PROFILES = ["Self", "Spouse", "Parents"];
 
@@ -61,6 +57,58 @@ const DEFAULT_GOLD_RATES = {
   "22K": 11665,
   "18K": 9545,
 };
+
+const TOUR_STEPS = [
+  {
+    page: "audit",
+    title: "Portfolio Audit",
+    badge: "Step 1 of 7",
+    description:
+      "Upload any broker holdings spreadsheet (.xlsx / .csv from Zerodha, Groww, Upstox, Angel One, or Dhan) using the Upload button in the top bar. You'll get instant P&L KPIs, an interactive sector exposure donut chart, and a filterable holdings table—with zero broker passwords.",
+  },
+  {
+    page: "wealth",
+    title: "Smart Wealth Tracker",
+    badge: "Step 2 of 7",
+    description:
+      "Track everything outside your broker: Gold (grams & purity with live daily rates + local rate override), manual Stocks (with live NSE price fetch), FD quarterly compounding, PF/EPF annual accrual, Cash, and Land (with CAGR%). Switch family profiles (Self, Spouse, Parents) under one login.",
+  },
+  {
+    page: "ailab",
+    title: "AI Lab (Phases 1–4)",
+    badge: "Step 3 of 7",
+    description:
+      "Stress-test your unified net worth with Phase 1 Crash & Rebalance sliders, print a Phase 2 Portfolio Roast executive memo as a PDF, run the Phase 3 LTCG/STCG Tax-Loss Harvesting Optimizer, and scan CAMS/KFintech CAS PDFs for overlap in Phase 4.",
+  },
+  {
+    page: "shortlist",
+    title: "Ranked Shortlist",
+    badge: "Step 4 of 7",
+    description:
+      "Your high-conviction Indian stock shortlist ranked by Conviction Score, valuation Zone, and ROCE%. Click Forecast on any row to jump straight into technicals and trend analysis.",
+  },
+  {
+    page: "forecast",
+    title: "Forecast Lab",
+    badge: "Step 5 of 7",
+    description:
+      "Enter any NSE or US ticker (e.g., BEL, JPM, NVDA) to view live price, Confluence score, 2×ATR volatility stop-loss, RSI (14), and 50-day moving average trend charts.",
+  },
+  {
+    page: "india",
+    title: "Core Picks Screener",
+    badge: "Step 6 of 7",
+    description:
+      "Browse core Indian equity candidates filtered by zone and fundamentals. Click any row's Forecast button to inspect its chart in the Forecast Lab.",
+  },
+  {
+    page: "us",
+    title: "US Watchlist",
+    badge: "Step 7 of 7",
+    description:
+      "Keep an eye on top US stocks and ETFs alongside your Indian portfolio. Switch between India and US anytime inside the Forecast Lab. You can replay this tour anytime from the Guide button.",
+  },
+];
 
 const calcYearsSince = (dateStr) => {
   if (!dateStr) return 0;
@@ -108,6 +156,14 @@ const calcLandCagr = (asset, currentVal) => {
   const yrs = currentYear - buyYear;
   if (cost <= 0 || buyYear <= 1900 || yrs <= 0 || currentVal <= 0) return null;
   return (Math.pow(currentVal / cost, 1 / yrs) - 1) * 100;
+};
+
+const extractRows = (data) => {
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data?.data)) return data.data;
+  if (Array.isArray(data?.items)) return data.items;
+  if (Array.isArray(data?.rows)) return data.rows;
+  return [];
 };
 
 const NAV_ITEMS = [
@@ -162,24 +218,26 @@ export default function App() {
   const [viewMode, setViewMode] = useState("brief");
   const [showGuide, setShowGuide] = useState(false);
 
+  // Walkthrough / Tour state
+  const [tourOpen, setTourOpen] = useState(false);
+  const [tourStep, setTourStep] = useState(0);
+
   const [audit, setAudit] = useState(null);
   const [shortlist, setShortlist] = useState([]);
   const [indiaList, setIndiaList] = useState([]);
   const [usList, setUsList] = useState([]);
+  const [loadingTab, setLoadingTab] = useState({});
+  const [tabError, setTabError] = useState({});
   const [loadedTabs, setLoadedTabs] = useState({});
   const [uploading, setUploading] = useState(false);
 
   const [selectedSector, setSelectedSector] = useState(null);
   const [selectedGrade, setSelectedGrade] = useState(null);
 
-  // Live Gold Rates from Render backend (with fallback)
   const [goldRates, setGoldRates] = useState(DEFAULT_GOLD_RATES);
   const [goldSource, setGoldSource] = useState("default");
-
-  // Multi-profile filter for Wealth tab
   const [profileFilter, setProfileFilter] = useState("All");
 
-  // Real-time Wealth state synced with Firestore onSnapshot
   const [manualAssets, setManualAssets] = useState([]);
   const [fetchingPrice, setFetchingPrice] = useState(false);
   const [newAsset, setNewAsset] = useState({
@@ -187,36 +245,29 @@ export default function App() {
     category: "Gold",
     name: "",
     amount: "",
-    // Gold
     grams: "",
     purity: "22K",
     customRate: "",
-    // Manual Stock
     symbol: "",
     qty: "",
     avgPrice: "",
     livePrice: "",
-    // FD / PF
     rate: "8.25",
     startDate: "",
     maturityDate: "",
     monthlyContrib: "",
-    // Land
     purchaseYear: "",
     estimatedValue: "",
     area: "",
     areaUnit: "cents",
     localRate: "",
-    // Note
     request: "",
   });
 
-  // Phase 1: What-If Crash & Rebalance Simulator state
   const [eqShock, setEqShock] = useState(0);
   const [goldShock, setGoldShock] = useState(0);
   const [cashToEq, setCashToEq] = useState(0);
 
-  // Guest preview state
   const isGuest = user?.isGuest === true;
   const [guestSecondsLeft, setGuestSecondsLeft] = useState(null);
   const [sessionExpiredMsg, setSessionExpiredMsg] = useState("");
@@ -228,7 +279,6 @@ export default function App() {
     }
   });
 
-  // Forecast Lab state
   const [market, setMarket] = useState("IN");
   const [symbol, setSymbol] = useState("BEL");
   const [forecast, setForecast] = useState(null);
@@ -262,7 +312,39 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Fetch live daily Gold rates from Render backend
+  // Auto-launch walkthrough for first-time users (and guest demo)
+  useEffect(() => {
+    if (!user || showSplash) return;
+    const tourKey = user.isGuest ? "fl-tour-done-guest" : `fl-tour-done-${user.uid}`;
+    if (!localStorage.getItem(tourKey)) {
+      setTourStep(0);
+      setPage(TOUR_STEPS[0].page);
+      setTourOpen(true);
+    }
+  }, [user, showSplash]);
+
+  const startTour = () => {
+    setShowGuide(false);
+    setTourStep(0);
+    setPage(TOUR_STEPS[0].page);
+    setTourOpen(true);
+  };
+
+  const closeTour = () => {
+    if (user) {
+      const tourKey = user.isGuest ? "fl-tour-done-guest" : `fl-tour-done-${user.uid}`;
+      localStorage.setItem(tourKey, "1");
+    }
+    setTourOpen(false);
+  };
+
+  const goToTourStep = (nextIdx) => {
+    const clamped = Math.max(0, Math.min(TOUR_STEPS.length - 1, nextIdx));
+    setTourStep(clamped);
+    setPage(TOUR_STEPS[clamped].page);
+  };
+
+  // Fetch live daily Gold rates
   useEffect(() => {
     if (!user) return;
     fetch(`${API_BASE}/gold-rate`)
@@ -276,7 +358,7 @@ export default function App() {
       .catch(() => {});
   }, [user]);
 
-  // Load Wealth from Firestore for signed-in users, or localStorage for guest
+  // Firestore real-time Wealth sync
   useEffect(() => {
     if (!user) return;
     if (user.isGuest) {
@@ -339,12 +421,19 @@ export default function App() {
     }
   };
 
+  // Guest timer — PAUSES automatically while the walkthrough (tourOpen) is active
   useEffect(() => {
     if (!isGuest) {
       setGuestSecondsLeft(null);
       return;
     }
-    const updateTimer = () => {
+    const id = setInterval(() => {
+      if (tourOpen) {
+        // Push expiration forward by 1 second so timer stays frozen during walkthrough
+        const currentExp = Number(localStorage.getItem("fl-guest-expires") || Date.now() + 120000);
+        localStorage.setItem("fl-guest-expires", String(currentExp + 1000));
+        return;
+      }
       const expiresAt = Number(localStorage.getItem("fl-guest-expires") || 0);
       const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
       setGuestSecondsLeft(remaining);
@@ -355,35 +444,43 @@ export default function App() {
         setGuestFcList([]);
         setSessionExpiredMsg("Your 2-minute guest preview has ended. Sign in for full access.");
       }
-    };
-    updateTimer();
-    const id = setInterval(updateTimer, 1000);
-    return () => clearInterval(id);
-  }, [isGuest]);
+    }, 1000);
 
-  // Speed Optimization: Lazy-load screener APIs only when tab is opened
+    // Initialize display immediately
+    const exp = Number(localStorage.getItem("fl-guest-expires") || 0);
+    if (exp > 0) setGuestSecondsLeft(Math.max(0, Math.ceil((exp - Date.now()) / 1000)));
+
+    return () => clearInterval(id);
+  }, [isGuest, tourOpen]);
+
+  // Resilient tab loader for Shortlist, Core Picks, US Watchlist
+  const fetchTabData = async (tabKey, endpoint, setter) => {
+    setLoadingTab((prev) => ({ ...prev, [tabKey]: true }));
+    setTabError((prev) => ({ ...prev, [tabKey]: "" }));
+    try {
+      const res = await fetch(`${API_BASE}${endpoint}`);
+      if (!res.ok) throw new Error(`Server returned ${res.status}`);
+      const json = await res.json();
+      const rows = extractRows(json);
+      setter(rows);
+      setLoadedTabs((prev) => ({ ...prev, [tabKey]: true }));
+    } catch (err) {
+      setTabError((prev) => ({ ...prev, [tabKey]: "Could not load data yet. Render may be waking up—click Retry." }));
+    } finally {
+      setLoadingTab((prev) => ({ ...prev, [tabKey]: false }));
+    }
+  };
+
   useEffect(() => {
     if (!user) return;
-    if (page === "shortlist" && !loadedTabs.shortlist) {
-      fetch(`${API_BASE}/shortlist`)
-        .then((r) => r.json())
-        .then((data) => setShortlist(Array.isArray(data) ? data : []))
-        .catch(() => {});
-      setLoadedTabs((prev) => ({ ...prev, shortlist: true }));
+    if (page === "shortlist" && !loadedTabs.shortlist && !loadingTab.shortlist) {
+      fetchTabData("shortlist", "/shortlist", setShortlist);
     }
-    if (page === "india" && !loadedTabs.india) {
-      fetch(`${API_BASE}/screener/IN`)
-        .then((r) => r.json())
-        .then((data) => setIndiaList(Array.isArray(data) ? data : []))
-        .catch(() => {});
-      setLoadedTabs((prev) => ({ ...prev, india: true }));
+    if (page === "india" && !loadedTabs.india && !loadingTab.india) {
+      fetchTabData("india", "/screener/IN", setIndiaList);
     }
-    if (page === "us" && !loadedTabs.us) {
-      fetch(`${API_BASE}/screener/US`)
-        .then((r) => r.json())
-        .then((data) => setUsList(Array.isArray(data) ? data : []))
-        .catch(() => {});
-      setLoadedTabs((prev) => ({ ...prev, us: true }));
+    if (page === "us" && !loadedTabs.us && !loadingTab.us) {
+      fetchTabData("us", "/screener/US", setUsList);
     }
   }, [page, user, loadedTabs]);
 
@@ -409,7 +506,6 @@ export default function App() {
     });
   }, [audit, selectedSector, selectedGrade]);
 
-  // Multi-profile filtered Wealth rows
   const filteredWealthAssets = useMemo(() => {
     if (profileFilter === "All") return manualAssets;
     return manualAssets.filter((a) => (a.profile || "Self") === profileFilter);
@@ -420,7 +516,6 @@ export default function App() {
     let current = 0;
     const catMap = {};
 
-    // Include uploaded broker holdings in Unified Net Worth Allocation when viewing "All" or "Self"
     if (audit?.totalValue && (profileFilter === "All" || profileFilter === "Self")) {
       catMap["Broker Stocks"] = (catMap["Broker Stocks"] || 0) + Number(audit.totalValue || 0);
     }
@@ -502,12 +597,8 @@ export default function App() {
     else if (eqPct > 75) risks.push(`High equity concentration (${eqPct}%): a 20% market dip could shave ~₹${Math.round(equity * 0.2).toLocaleString("en-IN")}.`);
     else if (total > 0) risks.push(`Equity weight is low (${eqPct}%): long-term inflation-beating growth may lag.`);
 
-    if (pct(cash) > 15) {
-      actions.push(`Deploy part of your idle Cash (${pct(cash)}%) gradually into index funds or core compounders.`);
-    }
-    if (gold === 0 && total > 0) {
-      actions.push(`Consider adding 5–10% Gold as a hedge against INR depreciation and equity volatility.`);
-    }
+    if (pct(cash) > 15) actions.push(`Deploy part of your idle Cash (${pct(cash)}%) gradually into index funds or core compounders.`);
+    if (gold === 0 && total > 0) actions.push(`Consider adding 5–10% Gold as a hedge against INR depreciation and equity volatility.`);
     if (audit?.holdings?.length > 0) {
       const worst = [...audit.holdings].sort((a, b) => Number(a.Profit || 0) - Number(b.Profit || 0))[0];
       if (worst && Number(worst.Profit) < 0) {
@@ -543,27 +634,22 @@ export default function App() {
       category: newAsset.category,
       name: label,
       amount: amt,
-      // Gold
       grams: newAsset.category === "Gold" ? Number(newAsset.grams || 0) : null,
       purity: newAsset.category === "Gold" ? newAsset.purity : null,
       customRate: newAsset.category === "Gold" && Number(newAsset.customRate) > 0 ? Number(newAsset.customRate) : null,
-      // Stock
       symbol: isStock ? newAsset.symbol.trim().toUpperCase() : null,
       qty: isStock ? Number(newAsset.qty || 0) : null,
       avgPrice: isStock ? Number(newAsset.avgPrice || 0) : null,
       livePrice: isStock ? Number(newAsset.livePrice || 0) : null,
-      // FD / PF
       rate: newAsset.category === "FD" || newAsset.category === "PF / EPF" ? Number(newAsset.rate || 8.25) : null,
       startDate: newAsset.category === "FD" || newAsset.category === "PF / EPF" ? newAsset.startDate : null,
       maturityDate: newAsset.category === "FD" ? newAsset.maturityDate : null,
       monthlyContrib: newAsset.category === "PF / EPF" ? Number(newAsset.monthlyContrib || 0) : null,
-      // Land
       purchaseYear: newAsset.category === "Land / Property" ? Number(newAsset.purchaseYear || 0) : null,
       estimatedValue: newAsset.category === "Land / Property" ? Number(newAsset.estimatedValue || amt) : null,
       area: newAsset.category === "Land / Property" ? Number(newAsset.area || 0) : null,
       areaUnit: newAsset.category === "Land / Property" ? newAsset.areaUnit : null,
       localRate: newAsset.category === "Land / Property" ? Number(newAsset.localRate || 0) : null,
-      // Note
       request: newAsset.request.trim(),
     };
 
@@ -672,6 +758,7 @@ export default function App() {
     setGuestFcList([]);
     setSessionExpiredMsg("");
     setManualAssets([]);
+    setTourOpen(false);
     if (!isGuest) await signOut(auth).catch(() => {});
     setUser(null);
   };
@@ -699,6 +786,7 @@ export default function App() {
             setSessionExpiredMsg("");
             localStorage.setItem("fl-guest-expires", String(Date.now() + 2 * 60 * 1000));
             localStorage.removeItem("fl-guest-fc");
+            localStorage.removeItem("fl-tour-done-guest");
             setGuestFcList([]);
             setUser({ uid: "guest", name: "Guest Preview", isGuest: true });
           }}
@@ -706,6 +794,8 @@ export default function App() {
       </>
     );
   }
+
+  const currentTour = TOUR_STEPS[tourStep];
 
   return (
     <div className="min-h-screen">
@@ -728,35 +818,40 @@ export default function App() {
             </div>
 
             {isGuest && guestSecondsLeft !== null && (
-              <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full fl-pill-bar text-[11px] font-semibold tabular-nums" style={{ color: guestSecondsLeft <= 30 ? "var(--accent)" : "var(--ink)" }}>
-                <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ background: guestSecondsLeft <= 30 ? "var(--accent)" : "#10b981" }} />
+              <div
+                title={tourOpen ? "Timer paused during walkthrough" : "Guest preview time remaining"}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full fl-pill-bar text-[11px] font-semibold tabular-nums"
+                style={{ color: tourOpen ? "#10b981" : guestSecondsLeft <= 30 ? "var(--accent)" : "var(--ink)" }}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${tourOpen ? "" : "animate-pulse"}`} style={{ background: tourOpen ? "#10b981" : guestSecondsLeft <= 30 ? "var(--accent)" : "#10b981" }} />
                 {String(Math.floor(guestSecondsLeft / 60)).padStart(2, "0")}:{String(guestSecondsLeft % 60).padStart(2, "0")}
+                {tourOpen && <span className="text-[9px] ml-0.5 uppercase">Paused</span>}
               </div>
             )}
 
-            <button onClick={() => setShowGuide(true)} title="Guide" className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full fl-pill-bar text-xs font-medium" style={{ color: "var(--ink)" }}>
+            <button onClick={() => setShowGuide(true)} title="Guide" className="fl-tab-btn inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full fl-pill-bar text-xs font-medium" style={{ color: "var(--ink)" }}>
               <BookOpen className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
               <span className="hidden sm:inline">Guide</span>
             </button>
 
-            <button onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))} aria-label="Toggle theme" className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center" style={{ color: "var(--ink)" }}>
+            <button onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))} aria-label="Toggle theme" className="fl-tab-btn w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center" style={{ color: "var(--ink)" }}>
               {theme === "light" ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
             </button>
 
-            <label className="inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 rounded-full fl-pill-bar text-xs font-medium cursor-pointer whitespace-nowrap" style={{ color: "var(--ink)" }}>
+            <label className="fl-tab-btn inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 rounded-full fl-pill-bar text-xs font-medium cursor-pointer whitespace-nowrap" style={{ color: "var(--ink)" }}>
               <Upload className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
               <span className="hidden sm:inline">{uploading ? "Loading..." : audit ? `${audit.count} Holdings` : "Upload .xlsx"}</span>
               <input type="file" accept=".xlsx,.xls,.csv" onChange={handleFileUpload} className="hidden" />
             </label>
 
-            <button onClick={handleLogout} title={`Sign out (${user.name})`} className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center" style={{ color: "var(--ink-muted)" }}>
+            <button onClick={handleLogout} title={`Sign out (${user.name})`} className="fl-tab-btn w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center" style={{ color: "var(--ink-muted)" }}>
               <LogOut className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 sm:pt-8 pb-16">
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 sm:pt-8 pb-24">
         <div className="flex justify-start sm:justify-center mb-6 sm:mb-10 overflow-x-auto pb-1 print:hidden">
           <nav className="inline-flex items-center gap-1 p-1 sm:p-1.5 rounded-full fl-pill-bar">
             {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
@@ -775,7 +870,7 @@ export default function App() {
         </div>
 
         <div key={page} className="page-transition">
-          {/* AI LAB: PHASE 1 + PHASE 2 + PHASE 3 (TAX) + PHASE 4 (CAS X-RAY) */}
+          {/* AI LAB */}
           {page === "ailab" && (
             <div>
               <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
@@ -787,10 +882,7 @@ export default function App() {
                     Stress-test your real portfolio, optimize taxes, scan CAS overlap, and print an executive memo.
                   </p>
                 </div>
-                <button
-                  onClick={() => window.print()}
-                  className="print:hidden inline-flex items-center gap-2 px-4 py-2 rounded-full fl-pill-active text-xs font-semibold hover:opacity-90"
-                >
+                <button onClick={() => window.print()} className="print:hidden inline-flex items-center gap-2 px-4 py-2 rounded-full fl-pill-active text-xs font-semibold hover:opacity-90">
                   <Printer className="w-3.5 h-3.5" /> Print / Save PDF Memo
                 </button>
               </div>
@@ -808,7 +900,6 @@ export default function App() {
                       </div>
                       <input type="range" min="-30" max="30" step="1" value={eqShock} onChange={(e) => setEqShock(Number(e.target.value))} className="w-full accent-[#F95738]" />
                     </div>
-
                     <div>
                       <div className="flex justify-between text-xs mb-1.5">
                         <span style={{ color: "var(--ink-secondary)" }}>Gold Move</span>
@@ -818,24 +909,14 @@ export default function App() {
                       </div>
                       <input type="range" min="-20" max="30" step="1" value={goldShock} onChange={(e) => setGoldShock(Number(e.target.value))} className="w-full accent-[#F95738]" />
                     </div>
-
                     <div>
                       <div className="flex justify-between text-xs mb-1.5">
                         <span style={{ color: "var(--ink-secondary)" }}>Deploy Cash → Equity</span>
                         <span className="font-semibold">₹{Number(cashToEq).toLocaleString("en-IN")}</span>
                       </div>
-                      <input
-                        type="range"
-                        min="0"
-                        max={Math.max(50000, unifiedBuckets.cash)}
-                        step="5000"
-                        value={cashToEq}
-                        onChange={(e) => setCashToEq(Number(e.target.value))}
-                        className="w-full accent-[#F95738]"
-                      />
+                      <input type="range" min="0" max={Math.max(50000, unifiedBuckets.cash)} step="5000" value={cashToEq} onChange={(e) => setCashToEq(Number(e.target.value))} className="w-full accent-[#F95738]" />
                     </div>
                   </div>
-
                   <div className="grid grid-cols-3 gap-3 mt-6 pt-5" style={{ borderTop: "1px solid var(--border)" }}>
                     <div>
                       <div className="text-[10px] uppercase tracking-wider" style={{ color: "var(--ink-muted)" }}>Current Net Worth</div>
@@ -878,32 +959,23 @@ export default function App() {
               <div className="fl-card rounded-3xl p-6 sm:p-8" style={{ borderLeft: "4px solid var(--accent)" }}>
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-5">
                   <div>
-                    <div className="text-[11px] uppercase tracking-wider font-semibold" style={{ color: "var(--accent)" }}>
-                      Phase 2 · Executive Audit Memo
-                    </div>
+                    <div className="text-[11px] uppercase tracking-wider font-semibold" style={{ color: "var(--accent)" }}>Phase 2 · Executive Audit Memo</div>
                     <h2 className="text-xl font-semibold mt-0.5">Portfolio Roast — {user.name}</h2>
                   </div>
                   <span className="text-xs" style={{ color: "var(--ink-muted)" }}>Generated {roastMemo.date}</span>
                 </div>
-
                 <div className="grid md:grid-cols-3 gap-5 text-xs sm:text-sm">
                   <div className="p-4 rounded-2xl" style={{ background: "var(--surface-muted)" }}>
                     <h4 className="font-semibold mb-2" style={{ color: "#10b981" }}>Strengths</h4>
-                    <ul className="space-y-1.5" style={{ color: "var(--ink-secondary)" }}>
-                      {roastMemo.strengths.map((s, i) => <li key={i}>• {s}</li>)}
-                    </ul>
+                    <ul className="space-y-1.5" style={{ color: "var(--ink-secondary)" }}>{roastMemo.strengths.map((s, i) => <li key={i}>• {s}</li>)}</ul>
                   </div>
                   <div className="p-4 rounded-2xl" style={{ background: "var(--surface-muted)" }}>
                     <h4 className="font-semibold mb-2" style={{ color: "var(--accent)" }}>Risks & Leaks</h4>
-                    <ul className="space-y-1.5" style={{ color: "var(--ink-secondary)" }}>
-                      {roastMemo.risks.map((r, i) => <li key={i}>• {r}</li>)}
-                    </ul>
+                    <ul className="space-y-1.5" style={{ color: "var(--ink-secondary)" }}>{roastMemo.risks.map((r, i) => <li key={i}>• {r}</li>)}</ul>
                   </div>
                   <div className="p-4 rounded-2xl" style={{ background: "var(--surface-muted)" }}>
                     <h4 className="font-semibold mb-2">Suggested Next Moves</h4>
-                    <ul className="space-y-1.5" style={{ color: "var(--ink-secondary)" }}>
-                      {roastMemo.actions.map((a, i) => <li key={i}>• {a}</li>)}
-                    </ul>
+                    <ul className="space-y-1.5" style={{ color: "var(--ink-secondary)" }}>{roastMemo.actions.map((a, i) => <li key={i}>• {a}</li>)}</ul>
                   </div>
                 </div>
               </div>
@@ -942,7 +1014,6 @@ export default function App() {
                     <KpiCard label="Total Profit / Loss" value={`${audit.totalProfit >= 0 ? "+" : ""}₹${audit.totalProfit.toLocaleString("en-IN")} (${audit.totalProfitPct}%)`} color={audit.totalProfit >= 0 ? "#10b981" : "var(--accent)"} />
                     <KpiCard label="Review Exit" value={audit.dRed} accent active={selectedGrade === "D_Red"} onClick={() => setSelectedGrade((g) => (g === "D_Red" ? null : "D_Red"))} />
                   </div>
-
                   <div className="grid lg:grid-cols-2 gap-4 sm:gap-6 mb-8">
                     <div className="fl-card rounded-3xl p-5 sm:p-6">
                       <h3 className="text-sm font-semibold mb-4">Sector Exposure (₹)</h3>
@@ -959,7 +1030,6 @@ export default function App() {
                         </ResponsiveContainer>
                       </div>
                     </div>
-
                     <div className="fl-card rounded-3xl p-5 sm:p-6 overflow-x-auto max-h-80">
                       <h3 className="text-sm font-semibold mb-4 inline-flex items-center gap-2">
                         <ShieldAlert className="w-4 h-4" style={{ color: "var(--accent)" }} /> Holdings P&L ({filteredHoldings.length})
@@ -1002,11 +1072,7 @@ export default function App() {
                 <div className="inline-flex items-center gap-1 p-1 rounded-full fl-pill-bar">
                   <Users className="w-3.5 h-3.5 ml-2 mr-1" style={{ color: "var(--accent)" }} />
                   {["All", ...FAMILY_PROFILES].map((p) => (
-                    <button
-                      key={p}
-                      onClick={() => setProfileFilter(p)}
-                      className={`fl-tab-btn px-3 py-1 rounded-full text-xs font-medium ${profileFilter === p ? "fl-pill-active" : ""}`}
-                    >
+                    <button key={p} onClick={() => setProfileFilter(p)} className={`fl-tab-btn px-3 py-1 rounded-full text-xs font-medium ${profileFilter === p ? "fl-pill-active" : ""}`}>
                       {p}
                     </button>
                   ))}
@@ -1032,13 +1098,17 @@ export default function App() {
                   <Plus className="w-4 h-4" style={{ color: "var(--accent)" }} /> Add {newAsset.category}
                 </h3>
                 <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                  <select value={newAsset.profile} onChange={(e) => setNewAsset({ ...newAsset, profile: e.target.value })} className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)", background: "var(--surface-solid)" }}>
-                    {FAMILY_PROFILES.map((p) => <option key={p} value={p}>{p}</option>)}
-                  </select>
+                  <CustomSelect
+                    value={newAsset.profile}
+                    onChange={(val) => setNewAsset({ ...newAsset, profile: val })}
+                    options={FAMILY_PROFILES}
+                  />
 
-                  <select value={newAsset.category} onChange={(e) => setNewAsset({ ...newAsset, category: e.target.value })} className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)", background: "var(--surface-solid)" }}>
-                    {ASSET_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
-                  </select>
+                  <CustomSelect
+                    value={newAsset.category}
+                    onChange={(val) => setNewAsset({ ...newAsset, category: val })}
+                    options={ASSET_CATEGORIES}
+                  />
 
                   <input
                     value={newAsset.name}
@@ -1068,11 +1138,15 @@ export default function App() {
                   {newAsset.category === "Gold" && (
                     <>
                       <input type="number" step="0.01" min="0.1" value={newAsset.grams} onChange={(e) => setNewAsset({ ...newAsset, grams: e.target.value })} placeholder="Weight (grams)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
-                      <select value={newAsset.purity} onChange={(e) => setNewAsset({ ...newAsset, purity: e.target.value })} className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)", background: "var(--surface-solid)" }}>
-                        <option value="22K">22K (₹{goldRates["22K"]}/g)</option>
-                        <option value="24K">24K (₹{goldRates["24K"]}/g)</option>
-                        <option value="18K">18K (₹{goldRates["18K"]}/g)</option>
-                      </select>
+                      <CustomSelect
+                        value={newAsset.purity}
+                        onChange={(val) => setNewAsset({ ...newAsset, purity: val })}
+                        options={[
+                          { value: "22K", label: `22K (₹${goldRates["22K"]}/g)` },
+                          { value: "24K", label: `24K (₹${goldRates["24K"]}/g)` },
+                          { value: "18K", label: `18K (₹${goldRates["18K"]}/g)` },
+                        ]}
+                      />
                       <input type="number" min="1" value={newAsset.customRate} onChange={(e) => setNewAsset({ ...newAsset, customRate: e.target.value })} placeholder="Override rate ₹/g (optional)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
                     </>
                   )}
@@ -1211,32 +1285,48 @@ export default function App() {
           {/* SHORTLIST */}
           {page === "shortlist" && (
             <div>
-              <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">Ranked Shortlist</h1>
-              <div className="fl-card rounded-3xl overflow-x-auto mt-6">
-                <table className="w-full text-xs sm:text-sm min-w-[560px]">
-                  <thead>
-                    <tr className="text-[11px] uppercase tracking-wider text-left" style={{ color: "var(--ink-muted)", background: "var(--surface-muted)", borderBottom: "1px solid var(--border)" }}>
-                      <th className="px-4 sm:px-6 py-4 font-medium">Score</th>
-                      <th className="px-4 sm:px-6 py-4 font-medium">Company</th>
-                      <th className="px-4 sm:px-6 py-4 font-medium">Zone</th>
-                      <th className="px-4 sm:px-6 py-4 font-medium">ROCE %</th>
-                      <th className="px-4 sm:px-6 py-4 text-right font-medium">Price</th>
-                      <th className="px-4 sm:px-6 py-4 text-right font-medium">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {shortlist.map((row, idx) => (
-                      <tr key={idx} style={{ borderBottom: "1px solid var(--border)", filter: isGuest && idx >= 2 ? "blur(5px)" : "none" }}>
-                        <td className="px-4 sm:px-6 py-3.5 font-semibold" style={{ color: "var(--accent)" }}>{row.Conviction_Score}</td>
-                        <td className="px-4 sm:px-6 py-3.5"><div className="font-semibold">{row.Company}</div><div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>{row.NSE_Sym}</div></td>
-                        <td className="px-4 sm:px-6 py-3.5">{row.Zone}</td>
-                        <td className="px-4 sm:px-6 py-3.5">{row.ROCE}%</td>
-                        <td className="px-4 sm:px-6 py-3.5 text-right font-semibold">₹{row.Live_Price}</td>
-                        <td className="px-4 sm:px-6 py-3.5 text-right"><button onClick={() => jumpToForecast(row.NSE_Sym, "IN")} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full fl-pill-active text-xs font-medium">Forecast <ArrowRight className="w-3 h-3" /></button></td>
+              <div className="flex items-center justify-between mb-6">
+                <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">Ranked Shortlist</h1>
+                <button
+                  onClick={() => fetchTabData("shortlist", "/shortlist", setShortlist)}
+                  className="fl-tab-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full fl-pill-bar text-xs font-medium"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingTab.shortlist ? "animate-spin" : ""}`} /> Refresh
+                </button>
+              </div>
+              <div className="fl-card rounded-3xl overflow-x-auto">
+                {loadingTab.shortlist && shortlist.length === 0 ? (
+                  <p className="p-12 text-center text-sm" style={{ color: "var(--ink-muted)" }}>Loading shortlist from Render...</p>
+                ) : tabError.shortlist && shortlist.length === 0 ? (
+                  <p className="p-12 text-center text-sm" style={{ color: "var(--accent)" }}>{tabError.shortlist}</p>
+                ) : shortlist.length === 0 ? (
+                  <p className="p-12 text-center text-sm" style={{ color: "var(--ink-muted)" }}>No shortlist rows returned yet. Click Refresh after the backend wakes up.</p>
+                ) : (
+                  <table className="w-full text-xs sm:text-sm min-w-[560px]">
+                    <thead>
+                      <tr className="text-[11px] uppercase tracking-wider text-left" style={{ color: "var(--ink-muted)", background: "var(--surface-muted)", borderBottom: "1px solid var(--border)" }}>
+                        <th className="px-4 sm:px-6 py-4 font-medium">Score</th>
+                        <th className="px-4 sm:px-6 py-4 font-medium">Company</th>
+                        <th className="px-4 sm:px-6 py-4 font-medium">Zone</th>
+                        <th className="px-4 sm:px-6 py-4 font-medium">ROCE %</th>
+                        <th className="px-4 sm:px-6 py-4 text-right font-medium">Price</th>
+                        <th className="px-4 sm:px-6 py-4 text-right font-medium">Action</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {shortlist.map((row, idx) => (
+                        <tr key={idx} style={{ borderBottom: "1px solid var(--border)", filter: isGuest && idx >= 2 ? "blur(5px)" : "none" }}>
+                          <td className="px-4 sm:px-6 py-3.5 font-semibold" style={{ color: "var(--accent)" }}>{row.Conviction_Score}</td>
+                          <td className="px-4 sm:px-6 py-3.5"><div className="font-semibold">{row.Company}</div><div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>{row.NSE_Sym}</div></td>
+                          <td className="px-4 sm:px-6 py-3.5">{row.Zone}</td>
+                          <td className="px-4 sm:px-6 py-3.5">{row.ROCE}%</td>
+                          <td className="px-4 sm:px-6 py-3.5 text-right font-semibold">₹{row.Live_Price}</td>
+                          <td className="px-4 sm:px-6 py-3.5 text-right"><button onClick={() => jumpToForecast(row.NSE_Sym, "IN")} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full fl-pill-active text-xs font-medium">Forecast <ArrowRight className="w-3 h-3" /></button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
               </div>
             </div>
           )}
@@ -1285,19 +1375,95 @@ export default function App() {
           )}
 
           {(page === "india" || page === "us") && (
-            <ScreenerView title={page === "india" ? "Core Picks Screener" : "US Watchlist"} rows={page === "india" ? indiaList : usList} market={page === "india" ? "IN" : "US"} viewMode={viewMode} onForecast={jumpToForecast} />
+            <ScreenerView
+              title={page === "india" ? "Core Picks Screener" : "US Watchlist"}
+              rows={page === "india" ? indiaList : usList}
+              loading={loadingTab[page]}
+              error={tabError[page]}
+              onRetry={() => fetchTabData(page, page === "india" ? "/screener/IN" : "/screener/US", page === "india" ? setIndiaList : setUsList)}
+              market={page === "india" ? "IN" : "US"}
+              onForecast={jumpToForecast}
+            />
           )}
         </div>
       </main>
 
+      {/* INTERACTIVE WALKTHROUGH OVERLAY */}
+      {tourOpen && currentTour && (
+        <div className="fixed bottom-5 right-5 left-5 sm:left-auto sm:w-[400px] z-[110] print:hidden">
+          <div className="fl-card rounded-3xl p-5 shadow-2xl border" style={{ background: "var(--surface-solid)", borderColor: "color-mix(in srgb, var(--accent) 45%, var(--border))" }}>
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider px-2.5 py-0.5 rounded-full" style={{ background: "color-mix(in srgb, var(--accent) 14%, transparent)", color: "var(--accent)" }}>
+                {currentTour.badge}
+              </span>
+              <button onClick={closeTour} className="text-xs font-medium hover:underline" style={{ color: "var(--ink-muted)" }}>
+                Skip tour
+              </button>
+            </div>
+            <h3 className="text-base font-semibold mb-1.5" style={{ color: "var(--ink)" }}>{currentTour.title}</h3>
+            <p className="text-xs leading-relaxed mb-4" style={{ color: "var(--ink-secondary)" }}>{currentTour.description}</p>
+
+            {/* Progress dots */}
+            <div className="flex items-center gap-1.5 mb-4">
+              {TOUR_STEPS.map((_, idx) => (
+                <button
+                  key={idx}
+                  onClick={() => goToTourStep(idx)}
+                  aria-label={`Go to step ${idx + 1}`}
+                  className="h-1.5 rounded-full transition-all duration-200"
+                  style={{
+                    width: idx === tourStep ? 20 : 6,
+                    background: idx === tourStep ? "var(--accent)" : "var(--border)",
+                  }}
+                />
+              ))}
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <button
+                onClick={() => goToTourStep(tourStep - 1)}
+                disabled={tourStep === 0}
+                className="fl-tab-btn inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full fl-pill-bar text-xs font-medium disabled:opacity-40"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" /> Back
+              </button>
+              {tourStep < TOUR_STEPS.length - 1 ? (
+                <button
+                  onClick={() => goToTourStep(tourStep + 1)}
+                  className="inline-flex items-center gap-1 px-4 py-1.5 rounded-full fl-pill-active text-xs font-semibold hover:opacity-90"
+                >
+                  Next <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              ) : (
+                <button
+                  onClick={closeTour}
+                  className="px-4 py-1.5 rounded-full fl-pill-active text-xs font-semibold hover:opacity-90"
+                >
+                  Finish Tour
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* GUIDE DRAWER */}
       {showGuide && (
         <div className="fixed inset-0 z-[100] flex justify-end print:hidden">
           <div className="absolute inset-0 bg-black/30 backdrop-blur-sm" onClick={() => setShowGuide(false)} />
           <div className="relative w-full max-w-md h-full p-6 overflow-y-auto fl-card border-l" style={{ background: "var(--surface-solid)" }}>
             <div className="flex items-center justify-between mb-6">
               <h2 className="text-lg font-semibold">Fin-Logics Guide</h2>
-              <button onClick={() => setShowGuide(false)} className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center"><X className="w-4 h-4" /></button>
+              <button onClick={() => setShowGuide(false)} className="fl-tab-btn w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center"><X className="w-4 h-4" /></button>
             </div>
+
+            <button
+              onClick={startTour}
+              className="w-full mb-5 py-2.5 px-4 rounded-2xl fl-pill-active text-xs font-semibold flex items-center justify-center gap-2 hover:opacity-90"
+            >
+              <Compass className="w-4 h-4" /> Start Interactive Walkthrough
+            </button>
+
             <div className="space-y-4">
               {GUIDE_ITEMS.map((item) => (
                 <div key={item.term} className="p-4 rounded-2xl" style={{ background: "var(--surface-muted)", border: "1px solid var(--border)" }}>
@@ -1362,10 +1528,10 @@ function LoginScreen({ theme, notice, onToggleTheme, onGuestLogin }) {
               <div className="text-[11px] mt-0.5" style={{ color: "var(--ink-muted)" }}>Noise out. Logic in.</div>
             </div>
           </div>
-          <button onClick={onToggleTheme} className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center">{theme === "light" ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}</button>
+          <button onClick={onToggleTheme} className="fl-tab-btn w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center">{theme === "light" ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}</button>
         </div>
         {notice && <div className="mb-4 px-3.5 py-2.5 rounded-2xl text-xs" style={{ color: "var(--accent)" }}>{notice}</div>}
-        <button onClick={handleGoogle} disabled={loading} className="w-full mb-4 py-2.5 rounded-full fl-pill-bar text-sm font-medium">Continue with Google</button>
+        <button onClick={handleGoogle} disabled={loading} className="fl-tab-btn w-full mb-4 py-2.5 rounded-full fl-pill-bar text-sm font-medium">Continue with Google</button>
         <form onSubmit={submit} className="space-y-3">
           {isSignUp && <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Your name" className="w-full px-4 py-2.5 rounded-2xl fl-pill-bar text-sm" style={{ color: "var(--ink)" }} />}
           <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Email address" className="w-full px-4 py-2.5 rounded-2xl fl-pill-bar text-sm" style={{ color: "var(--ink)" }} />
@@ -1391,22 +1557,35 @@ function KpiCard({ label, value, accent, active, color, onClick }) {
   );
 }
 
-function ScreenerView({ title, rows, market, onForecast }) {
+function ScreenerView({ title, rows, loading, error, onRetry, market, onForecast }) {
   return (
     <div>
-      <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">{title}</h1>
-      <div className="fl-card rounded-3xl overflow-x-auto mt-6">
-        <table className="w-full text-xs sm:text-sm min-w-[460px]">
-          <tbody>
-            {rows.slice(0, 60).map((r, i) => (
-              <tr key={i} style={{ borderBottom: "1px solid var(--border)" }}>
-                <td className="px-4 sm:px-6 py-3.5 font-semibold">{r.Company}</td>
-                <td className="px-4 sm:px-6 py-3.5">{r.Zone}</td>
-                <td className="px-4 sm:px-6 py-3.5 text-right"><button onClick={() => onForecast(r.Sym_Clean || r.Symbol, market)} className="px-3 py-1.5 rounded-full fl-pill-active text-xs font-medium">Forecast</button></td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <div className="flex items-center justify-between mb-6">
+        <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">{title}</h1>
+        <button onClick={onRetry} className="fl-tab-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full fl-pill-bar text-xs font-medium">
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> Refresh
+        </button>
+      </div>
+      <div className="fl-card rounded-3xl overflow-x-auto">
+        {loading && rows.length === 0 ? (
+          <p className="p-12 text-center text-sm" style={{ color: "var(--ink-muted)" }}>Loading screener data from Render...</p>
+        ) : error && rows.length === 0 ? (
+          <p className="p-12 text-center text-sm" style={{ color: "var(--accent)" }}>{error}</p>
+        ) : rows.length === 0 ? (
+          <p className="p-12 text-center text-sm" style={{ color: "var(--ink-muted)" }}>No rows returned yet. Click Refresh after the backend wakes up.</p>
+        ) : (
+          <table className="w-full text-xs sm:text-sm min-w-[460px]">
+            <tbody>
+              {rows.slice(0, 60).map((r, i) => (
+                <tr key={i} style={{ borderBottom: "1px solid var(--border)" }}>
+                  <td className="px-4 sm:px-6 py-3.5 font-semibold">{r.Company}</td>
+                  <td className="px-4 sm:px-6 py-3.5">{r.Zone}</td>
+                  <td className="px-4 sm:px-6 py-3.5 text-right"><button onClick={() => onForecast(r.Sym_Clean || r.Symbol, market)} className="px-3 py-1.5 rounded-full fl-pill-active text-xs font-medium">Forecast</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </div>
     </div>
   );
