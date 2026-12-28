@@ -8,10 +8,13 @@ import {
   Layers,
   LogOut,
   Moon,
+  Plus,
   ShieldAlert,
   Sun,
+  Trash2,
   TrendingUp,
   Upload,
+  Wallet,
   X,
 } from "lucide-react";
 import {
@@ -40,10 +43,13 @@ const GRADE_LABELS = {
   D_Red: "Review Exit",
 };
 
+const ASSET_CATEGORIES = ["Stock", "PF / EPF", "Cash / FD", "Gold", "Land / Property", "Other"];
+
 const formatGrade = (raw) => GRADE_LABELS[raw] || raw || "—";
 
 const NAV_ITEMS = [
   { id: "audit", label: "Audit", icon: BarChart3 },
+  { id: "wealth", label: "Wealth", icon: Wallet },
   { id: "shortlist", label: "Shortlist", icon: TrendingUp },
   { id: "forecast", label: "Forecast Lab", icon: Activity },
   { id: "india", label: "Core Picks", icon: Layers },
@@ -57,7 +63,7 @@ const GUIDE_ITEMS = [
   },
   {
     term: "Growth Watch",
-    desc: "Quality companies showing solid fundamentals that are worth tracking for better valuation or technical entry points.",
+    desc: "Quality companies showing solid fundamentals worth tracking for better valuation or technical entry points.",
   },
   {
     term: "Hold / Neutral",
@@ -85,26 +91,38 @@ const GUIDE_ITEMS = [
   },
 ];
 
-// Concept A: The Logic Gate F
-function FinLogicsLogo({ size = 28 }) {
+// Faithful vector SVG recreation of your uploaded Fin-Logics logo (auto Light / Dark mode)
+function FinLogicsLogo({ size = 30 }) {
   return (
     <svg
       width={size}
       height={size}
-      viewBox="0 0 36 36"
+      viewBox="0 0 100 100"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       aria-label="Fin-Logics logo"
     >
-      <rect width="36" height="36" rx="10" fill="var(--ink)" />
-      <path d="M10.5 11.5H23.5L20.5 15.5H10.5V11.5Z" fill="var(--bg)" />
-      <path d="M10.5 18.5H19L16 22.5H14.5V26H10.5V18.5Z" fill="var(--bg)" opacity="0.92" />
-      <circle cx="24.5" cy="21" r="3" fill="var(--accent)" />
+      <path
+        d="M27.5 64.5L39.5 47.5L52.5 59.5L71.5 34.5"
+        stroke="var(--ink)"
+        strokeWidth="9.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M55.5 35.5L73.5 32.5L71.5 50.5"
+        stroke="var(--ink)"
+        strokeWidth="9.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <circle cx="17.5" cy="74.5" r="7.5" fill="var(--accent)" />
     </svg>
   );
 }
 
 export default function App() {
+  const [showSplash, setShowSplash] = useState(true);
   const [user, setUser] = useState(() => {
     try {
       return JSON.parse(localStorage.getItem("fl-user") || "null");
@@ -127,6 +145,21 @@ export default function App() {
   const [selectedSector, setSelectedSector] = useState(null);
   const [selectedGrade, setSelectedGrade] = useState(null);
 
+  // Manual Wealth & Investments (Stocks, PF, Cash, Gold, Land, Other + Request/Note)
+  const [manualAssets, setManualAssets] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem("fl-manual-assets") || "[]");
+    } catch {
+      return [];
+    }
+  });
+  const [newAsset, setNewAsset] = useState({
+    category: "PF / EPF",
+    name: "",
+    amount: "",
+    request: "",
+  });
+
   // Guest timer & preview limits
   const isGuest = user?.username === "guest";
   const [guestSecondsLeft, setGuestSecondsLeft] = useState(null);
@@ -147,11 +180,19 @@ export default function App() {
   const [fcError, setFcError] = useState("");
 
   useEffect(() => {
+    const t = setTimeout(() => setShowSplash(false), 1600);
+    return () => clearTimeout(t);
+  }, []);
+
+  useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("fl-theme", theme);
   }, [theme]);
 
-  // 2-minute live countdown & auto-kickout for guest sessions
+  useEffect(() => {
+    localStorage.setItem("fl-manual-assets", JSON.stringify(manualAssets));
+  }, [manualAssets]);
+
   useEffect(() => {
     if (!user || user.username !== "guest") {
       setGuestSecondsLeft(null);
@@ -169,7 +210,7 @@ export default function App() {
         localStorage.removeItem("fl-guest-fc");
         setUser(null);
         setGuestFcList([]);
-        setSessionExpiredMsg("Your 2-minute guest preview has ended. Sign in as Portfolio Lead for full access.");
+        setSessionExpiredMsg("Your 2-minute guest preview has ended. Sign in for full access.");
       }
     };
 
@@ -206,6 +247,40 @@ export default function App() {
       return true;
     });
   }, [audit, selectedSector, selectedGrade]);
+
+  const manualTotal = useMemo(
+    () => manualAssets.reduce((sum, item) => sum + Number(item.amount || 0), 0),
+    [manualAssets]
+  );
+
+  const manualByCategory = useMemo(() => {
+    const map = {};
+    manualAssets.forEach((a) => {
+      map[a.category] = (map[a.category] || 0) + Number(a.amount || 0);
+    });
+    return Object.entries(map).map(([name, value]) => ({ name, value }));
+  }, [manualAssets]);
+
+  const handleAddManualAsset = (e) => {
+    e.preventDefault();
+    const amt = Number(newAsset.amount);
+    if (!newAsset.name.trim() || !amt || amt <= 0) return;
+    setManualAssets((prev) => [
+      {
+        id: Date.now(),
+        category: newAsset.category,
+        name: newAsset.name.trim(),
+        amount: amt,
+        request: newAsset.request.trim(),
+      },
+      ...prev,
+    ]);
+    setNewAsset({ category: newAsset.category, name: "", amount: "", request: "" });
+  };
+
+  const handleDeleteManualAsset = (id) => {
+    setManualAssets((prev) => prev.filter((item) => item.id !== id));
+  };
 
   const isForecastLocked =
     isGuest &&
@@ -280,47 +355,63 @@ export default function App() {
     setSessionExpiredMsg("");
   };
 
+  const splashElement = showSplash ? (
+    <div className="fl-splash-overlay" aria-hidden="true">
+      <div className="fl-splash-content">
+        <FinLogicsLogo size={68} />
+        <div className="text-2xl font-bold tracking-tight" style={{ color: "var(--ink)" }}>
+          Fin-Logics<span style={{ color: "var(--accent)" }}>+</span>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   if (!user) {
     return (
-      <LoginScreen
-        theme={theme}
-        notice={sessionExpiredMsg}
-        onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
-        onLogin={(loggedInUser) => {
-          setSessionExpiredMsg("");
-          if (loggedInUser.username === "guest") {
-            localStorage.setItem("fl-guest-expires", String(Date.now() + 2 * 60 * 1000));
-            localStorage.removeItem("fl-guest-fc");
-            setGuestFcList([]);
-          } else {
-            localStorage.removeItem("fl-guest-expires");
-          }
-          localStorage.setItem("fl-user", JSON.stringify(loggedInUser));
-          setUser(loggedInUser);
-        }}
-      />
+      <>
+        {splashElement}
+        <LoginScreen
+          theme={theme}
+          notice={sessionExpiredMsg}
+          onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+          onLogin={(loggedInUser) => {
+            setSessionExpiredMsg("");
+            if (loggedInUser.username === "guest") {
+              localStorage.setItem("fl-guest-expires", String(Date.now() + 2 * 60 * 1000));
+              localStorage.removeItem("fl-guest-fc");
+              setGuestFcList([]);
+            } else {
+              localStorage.removeItem("fl-guest-expires");
+            }
+            localStorage.setItem("fl-user", JSON.stringify(loggedInUser));
+            setUser(loggedInUser);
+          }}
+        />
+      </>
     );
   }
 
   return (
     <div className="min-h-screen">
-      {/* Top Header */}
+      {splashElement}
+
+      {/* Top Header (clean on both desktop & mobile) */}
       <header className="sticky top-0 z-50 fl-header">
-        <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-4">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2">
           <button
             onClick={() => setPage("audit")}
-            className="inline-flex items-center gap-2.5 text-lg font-bold tracking-tight whitespace-nowrap"
+            className="inline-flex items-center gap-2 text-base sm:text-lg font-bold tracking-tight whitespace-nowrap"
             style={{ color: "var(--ink)" }}
           >
-            <FinLogicsLogo size={28} />
+            <FinLogicsLogo size={26} />
             <span>
               Fin-Logics<span style={{ color: "var(--accent)" }}>+</span>
             </span>
           </button>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2">
             {/* Brief / Full Switch */}
-            <div className="hidden sm:flex p-0.5 rounded-full fl-pill-bar">
+            <div className="hidden md:flex p-0.5 rounded-full fl-pill-bar">
               {["brief", "full"].map((m) => (
                 <button
                   key={m}
@@ -334,10 +425,10 @@ export default function App() {
               ))}
             </div>
 
-            {/* Guest Live Countdown Timer */}
+            {/* Guest Countdown */}
             {isGuest && guestSecondsLeft !== null && (
               <div
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full fl-pill-bar text-xs font-semibold tabular-nums whitespace-nowrap"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full fl-pill-bar text-[11px] font-semibold tabular-nums"
                 style={{
                   color: guestSecondsLeft <= 30 ? "var(--accent)" : "var(--ink)",
                   borderColor: guestSecondsLeft <= 30 ? "var(--accent)" : undefined,
@@ -352,34 +443,36 @@ export default function App() {
               </div>
             )}
 
-            {/* Metric Guide Button */}
+            {/* Guide */}
             <button
               onClick={() => setShowGuide(true)}
-              title="Metric & Label Guide"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full fl-pill-bar text-xs font-medium hover:opacity-80"
+              title="Guide"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full fl-pill-bar text-xs font-medium"
               style={{ color: "var(--ink)" }}
             >
               <BookOpen className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
               <span className="hidden sm:inline">Guide</span>
             </button>
 
-            {/* Dark / Light Switch */}
+            {/* Theme */}
             <button
               onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
               aria-label="Toggle theme"
-              className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center hover:scale-105 transition-transform"
+              className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center"
               style={{ color: "var(--ink)" }}
             >
               {theme === "light" ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
             </button>
 
-            {/* Upload */}
+            {/* Broker-agnostic Upload */}
             <label
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full fl-pill-bar text-xs font-medium cursor-pointer hover:opacity-85 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 rounded-full fl-pill-bar text-xs font-medium cursor-pointer whitespace-nowrap"
               style={{ color: "var(--ink)" }}
             >
               <Upload className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
-              {uploading ? "Loading..." : audit ? `${audit.count} Holdings` : "Upload .xlsx"}
+              <span className="hidden sm:inline">
+                {uploading ? "Loading..." : audit ? `${audit.count} Holdings` : "Upload .xlsx"}
+              </span>
               <input type="file" accept=".xlsx,.xls,.csv" onChange={handleFileUpload} className="hidden" />
             </label>
 
@@ -387,7 +480,7 @@ export default function App() {
             <button
               onClick={handleLogout}
               title={`Sign out (${user.name})`}
-              className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center hover:opacity-75"
+              className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center"
               style={{ color: "var(--ink-muted)" }}
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -397,17 +490,17 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="max-w-6xl mx-auto px-6 pt-8 pb-16">
-        {/* Lowered Navigation Tabs Bar */}
-        <div className="flex justify-center mb-10 overflow-x-auto">
-          <nav className="inline-flex items-center gap-1 p-1.5 rounded-full fl-pill-bar">
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 sm:pt-8 pb-16">
+        {/* Scroll-friendly Nav Tabs Bar (left-aligned on mobile so nothing gets clipped) */}
+        <div className="flex justify-start sm:justify-center mb-6 sm:mb-10 overflow-x-auto pb-1">
+          <nav className="inline-flex items-center gap-1 p-1 sm:p-1.5 rounded-full fl-pill-bar">
             {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
               const active = page === id;
               return (
                 <button
                   key={id}
                   onClick={() => setPage(id)}
-                  className={`fl-tab-btn inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-medium whitespace-nowrap ${
+                  className={`fl-tab-btn inline-flex items-center gap-1.5 px-3 sm:px-4 py-1.5 sm:py-2 rounded-full text-xs font-medium whitespace-nowrap ${
                     active ? "fl-pill-active" : ""
                   }`}
                 >
@@ -419,34 +512,37 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Animated Page Container */}
         <div key={page} className="page-transition">
           {/* PORTFOLIO AUDIT */}
           {page === "audit" && (
             <div>
-              <h1 className="text-4xl font-semibold tracking-tight">Portfolio Audit</h1>
-              <p className="text-sm mt-1.5 mb-8" style={{ color: "var(--ink-muted)" }}>
-                Welcome back, {user.name.split(" ")[0]}. Click any widget or chart slice to filter your holdings.
+              <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">Portfolio Audit</h1>
+              <p className="text-xs sm:text-sm mt-1.5 mb-6 sm:mb-8" style={{ color: "var(--ink-muted)" }}>
+                Works with Zerodha, Groww, Upstox, Angel One, Dhan & custom spreadsheets. Click any widget or slice to filter.
               </p>
 
               {!audit ? (
-                <div className="fl-card rounded-3xl p-16 text-center">
+                <div className="fl-card rounded-3xl p-8 sm:p-16 text-center">
                   <div
                     className="w-12 h-12 rounded-2xl flex items-center justify-center mx-auto mb-4"
                     style={{ background: "color-mix(in srgb, var(--accent) 12%, transparent)" }}
                   >
                     <Upload className="w-6 h-6" style={{ color: "var(--accent)" }} />
                   </div>
-                  <h3 className="text-lg font-semibold">Upload Zerodha Holdings</h3>
-                  <p className="text-sm mt-1 max-w-sm mx-auto" style={{ color: "var(--ink-muted)" }}>
-                    Click <span className="font-medium" style={{ color: "var(--ink)" }}>Upload .xlsx</span> in the top-right bar to generate your live audit.
+                  <h3 className="text-base sm:text-lg font-semibold">Upload Holdings (.xlsx / .csv)</h3>
+                  <p className="text-xs sm:text-sm mt-1 max-w-sm mx-auto" style={{ color: "var(--ink-muted)" }}>
+                    Click the upload icon in the top-right bar, or open the{" "}
+                    <button onClick={() => setPage("wealth")} className="underline font-medium" style={{ color: "var(--ink)" }}>
+                      Wealth
+                    </button>{" "}
+                    tab to add stocks, PF, cash, gold, or land manually.
                   </p>
                 </div>
               ) : (
                 <>
-                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mb-6 sm:mb-8">
                     <KpiCard
-                      label="Portfolio Value"
+                      label="Broker Holdings"
                       value={`₹${audit.totalValue.toLocaleString("en-IN")}`}
                       active={!selectedGrade && !selectedSector}
                       onClick={() => {
@@ -507,25 +603,24 @@ export default function App() {
                     </div>
                   )}
 
-                  <div className="grid lg:grid-cols-2 gap-6 mb-8">
-                    <div className="fl-card rounded-3xl p-6">
+                  <div className="grid lg:grid-cols-2 gap-4 sm:gap-6 mb-8">
+                    <div className="fl-card rounded-3xl p-5 sm:p-6">
                       <div className="flex items-center justify-between mb-4">
                         <h3 className="text-sm font-semibold">Sector Exposure (₹)</h3>
                         <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                          Click slice to filter
+                          Tap slice to filter
                         </span>
                       </div>
-                      <div className="h-64">
+                      <div className="h-56 sm:h-64">
                         <ResponsiveContainer width="100%" height="100%">
                           <PieChart style={{ outline: "none" }}>
                             <Pie
                               data={audit.sectorExposure}
                               dataKey="Current_Value"
                               nameKey="Sector"
-                              innerRadius={62}
-                              outerRadius={95}
+                              innerRadius={56}
+                              outerRadius={88}
                               stroke="none"
-                              isAnimationActive={true}
                               onClick={(entry) => {
                                 const sec = entry?.Sector || entry?.name;
                                 if (!sec) return;
@@ -551,14 +646,12 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="fl-card rounded-3xl p-6 overflow-auto max-h-80">
-                      <h3 className="text-sm font-semibold mb-4 flex items-center justify-between">
-                        <span className="inline-flex items-center gap-2">
-                          <ShieldAlert className="w-4 h-4" style={{ color: "var(--accent)" }} />
-                          Holdings Snapshot ({filteredHoldings.length})
-                        </span>
+                    <div className="fl-card rounded-3xl p-5 sm:p-6 overflow-x-auto max-h-80">
+                      <h3 className="text-sm font-semibold mb-4 inline-flex items-center gap-2">
+                        <ShieldAlert className="w-4 h-4" style={{ color: "var(--accent)" }} />
+                        Holdings Snapshot ({filteredHoldings.length})
                       </h3>
-                      <table className="w-full text-xs">
+                      <table className="w-full text-xs min-w-[340px]">
                         <thead>
                           <tr
                             className="text-left"
@@ -567,7 +660,6 @@ export default function App() {
                             <th className="pb-2 font-medium">Symbol</th>
                             <th className="pb-2 font-medium">Rating</th>
                             <th className="pb-2 font-medium">Zone</th>
-                            {viewMode === "full" && <th className="pb-2 font-medium">Sector</th>}
                             <th className="pb-2 text-right font-medium">Value</th>
                           </tr>
                         </thead>
@@ -575,11 +667,7 @@ export default function App() {
                           {filteredHoldings.map((h, i) => (
                             <tr key={i} style={{ borderBottom: "1px solid var(--border)" }}>
                               <td className="py-2.5 font-semibold">
-                                <button
-                                  onClick={() => jumpToForecast(h.Sym_Clean, "IN")}
-                                  className="hover:opacity-70 transition"
-                                  style={{ color: "var(--ink)" }}
-                                >
+                                <button onClick={() => jumpToForecast(h.Sym_Clean, "IN")} style={{ color: "var(--ink)" }}>
                                   {h.Sym_Clean}
                                 </button>
                               </td>
@@ -589,27 +677,11 @@ export default function App() {
                               <td className="py-2.5" style={{ color: "var(--ink-muted)" }}>
                                 {h.Zone || "—"}
                               </td>
-                              {viewMode === "full" && (
-                                <td className="py-2.5" style={{ color: "var(--ink-muted)" }}>
-                                  {h.Sector || "—"}
-                                </td>
-                              )}
                               <td className="py-2.5 text-right font-medium">
                                 ₹{Number(h.Current_Value || 0).toLocaleString("en-IN")}
                               </td>
                             </tr>
                           ))}
-                          {filteredHoldings.length === 0 && (
-                            <tr>
-                              <td
-                                colSpan={viewMode === "full" ? 5 : 4}
-                                className="py-8 text-center"
-                                style={{ color: "var(--ink-muted)" }}
-                              >
-                                No holdings match the selected filter.
-                              </td>
-                            </tr>
-                          )}
                         </tbody>
                       </table>
                     </div>
@@ -619,15 +691,167 @@ export default function App() {
             </div>
           )}
 
+          {/* WEALTH & MANUAL INVESTMENTS */}
+          {page === "wealth" && (
+            <div>
+              <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">Wealth Tracker</h1>
+              <p className="text-xs sm:text-sm mt-1.5 mb-6" style={{ color: "var(--ink-muted)" }}>
+                Add stocks, PF / EPF, cash, gold, land, or any other investment with an optional note or action request.
+              </p>
+
+              <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4 mb-6">
+                <KpiCard label="Manual Assets" value={`₹${manualTotal.toLocaleString("en-IN")}`} accent />
+                <KpiCard
+                  label="Combined Net Worth"
+                  value={`₹${((audit?.totalValue || 0) + manualTotal).toLocaleString("en-IN")}`}
+                />
+                <KpiCard label="Entries Tracked" value={manualAssets.length} />
+              </div>
+
+              {/* Add Entry Form */}
+              <form onSubmit={handleAddManualAsset} className="fl-card rounded-3xl p-5 sm:p-6 mb-6">
+                <h3 className="text-sm font-semibold mb-4 flex items-center gap-2">
+                  <Plus className="w-4 h-4" style={{ color: "var(--accent)" }} /> Add Investment
+                </h3>
+                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <select
+                    value={newAsset.category}
+                    onChange={(e) => setNewAsset({ ...newAsset, category: e.target.value })}
+                    className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
+                    style={{ color: "var(--ink)", background: "var(--surface-solid)" }}
+                  >
+                    {ASSET_CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={newAsset.name}
+                    onChange={(e) => setNewAsset({ ...newAsset, name: e.target.value })}
+                    placeholder="Name (e.g., EPF, Sovereign Gold, Plot)"
+                    className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
+                    style={{ color: "var(--ink)" }}
+                  />
+                  <input
+                    type="number"
+                    min="1"
+                    value={newAsset.amount}
+                    onChange={(e) => setNewAsset({ ...newAsset, amount: e.target.value })}
+                    placeholder="Amount invested (₹)"
+                    className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
+                    style={{ color: "var(--ink)" }}
+                  />
+                  <input
+                    value={newAsset.request}
+                    onChange={(e) => setNewAsset({ ...newAsset, request: e.target.value })}
+                    placeholder="Request / note (optional)"
+                    className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
+                    style={{ color: "var(--ink)" }}
+                  />
+                </div>
+                <div className="mt-4 flex justify-end">
+                  <button
+                    type="submit"
+                    className="px-5 py-2 rounded-full fl-pill-active text-xs font-semibold hover:opacity-90"
+                  >
+                    Save Investment
+                  </button>
+                </div>
+              </form>
+
+              <div className="grid lg:grid-cols-3 gap-4 sm:gap-6">
+                <div className="fl-card rounded-3xl p-5 sm:p-6">
+                  <h3 className="text-sm font-semibold mb-4">Allocation by Type</h3>
+                  {manualByCategory.length === 0 ? (
+                    <p className="text-xs py-12 text-center" style={{ color: "var(--ink-muted)" }}>
+                      Add an entry above to see your mix.
+                    </p>
+                  ) : (
+                    <div className="h-52">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <PieChart style={{ outline: "none" }}>
+                          <Pie
+                            data={manualByCategory}
+                            dataKey="value"
+                            nameKey="name"
+                            innerRadius={48}
+                            outerRadius={76}
+                            stroke="none"
+                          >
+                            {manualByCategory.map((_, idx) => (
+                              <Cell key={idx} fill={pieColors[idx % pieColors.length]} style={{ outline: "none" }} />
+                            ))}
+                          </Pie>
+                          <Tooltip contentStyle={tooltipStyle} />
+                        </PieChart>
+                      </ResponsiveContainer>
+                    </div>
+                  )}
+                </div>
+
+                <div className="lg:col-span-2 fl-card rounded-3xl p-5 sm:p-6 overflow-x-auto">
+                  <h3 className="text-sm font-semibold mb-4">Your Entries ({manualAssets.length})</h3>
+                  {manualAssets.length === 0 ? (
+                    <p className="text-xs py-12 text-center" style={{ color: "var(--ink-muted)" }}>
+                      No manual investments added yet. Saved securely in your browser.
+                    </p>
+                  ) : (
+                    <table className="w-full text-xs sm:text-sm min-w-[460px]">
+                      <thead>
+                        <tr
+                          className="text-[11px] uppercase tracking-wider text-left"
+                          style={{ color: "var(--ink-muted)", borderBottom: "1px solid var(--border)" }}
+                        >
+                          <th className="pb-2.5 font-medium">Type</th>
+                          <th className="pb-2.5 font-medium">Name</th>
+                          <th className="pb-2.5 font-medium">Request / Note</th>
+                          <th className="pb-2.5 text-right font-medium">Invested</th>
+                          <th className="pb-2.5 text-right font-medium" />
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {manualAssets.map((item) => (
+                          <tr key={item.id} style={{ borderBottom: "1px solid var(--border)" }}>
+                            <td className="py-3 text-xs font-medium" style={{ color: "var(--accent)" }}>
+                              {item.category}
+                            </td>
+                            <td className="py-3 font-semibold">{item.name}</td>
+                            <td className="py-3 text-xs" style={{ color: "var(--ink-muted)" }}>
+                              {item.request || "—"}
+                            </td>
+                            <td className="py-3 text-right font-semibold">
+                              ₹{Number(item.amount).toLocaleString("en-IN")}
+                            </td>
+                            <td className="py-3 text-right">
+                              <button
+                                onClick={() => handleDeleteManualAsset(item.id)}
+                                aria-label="Delete"
+                                className="p-1.5 rounded-full hover:opacity-70"
+                                style={{ color: "var(--ink-muted)" }}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* RANKED SHORTLIST */}
           {page === "shortlist" && (
             <div>
-              <h1 className="text-4xl font-semibold tracking-tight">Ranked Shortlist</h1>
-              <p className="text-sm mt-1.5 mb-6" style={{ color: "var(--ink-muted)" }}>
-                Switch to <span className="font-medium" style={{ color: "var(--ink)" }}>Full</span> in the top bar for deeper fundamental metrics.
+              <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">Ranked Shortlist</h1>
+              <p className="text-xs sm:text-sm mt-1.5 mb-6" style={{ color: "var(--ink-muted)" }}>
+                Switch to <span className="font-medium" style={{ color: "var(--ink)" }}>Full</span> on desktop for deeper fundamental metrics.
               </p>
               <div className="fl-card rounded-3xl overflow-x-auto">
-                <table className="w-full text-sm">
+                <table className="w-full text-xs sm:text-sm min-w-[560px]">
                   <thead>
                     <tr
                       className="text-[11px] uppercase tracking-wider text-left"
@@ -637,20 +861,20 @@ export default function App() {
                         borderBottom: "1px solid var(--border)",
                       }}
                     >
-                      <th className="px-6 py-4 font-medium">Score</th>
-                      <th className="px-6 py-4 font-medium">Company</th>
-                      <th className="px-6 py-4 font-medium">Zone</th>
-                      <th className="px-6 py-4 font-medium">ROCE %</th>
+                      <th className="px-4 sm:px-6 py-4 font-medium">Score</th>
+                      <th className="px-4 sm:px-6 py-4 font-medium">Company</th>
+                      <th className="px-4 sm:px-6 py-4 font-medium">Zone</th>
+                      <th className="px-4 sm:px-6 py-4 font-medium">ROCE %</th>
                       {viewMode === "full" && (
                         <>
-                          <th className="px-6 py-4 font-medium">Sector</th>
-                          <th className="px-6 py-4 font-medium">D/E</th>
-                          <th className="px-6 py-4 font-medium">ROE %</th>
-                          <th className="px-6 py-4 font-medium">P/E</th>
+                          <th className="px-4 sm:px-6 py-4 font-medium">Sector</th>
+                          <th className="px-4 sm:px-6 py-4 font-medium">D/E</th>
+                          <th className="px-4 sm:px-6 py-4 font-medium">ROE %</th>
+                          <th className="px-4 sm:px-6 py-4 font-medium">P/E</th>
                         </>
                       )}
-                      <th className="px-6 py-4 text-right font-medium">Price</th>
-                      <th className="px-6 py-4 text-right font-medium">Action</th>
+                      <th className="px-4 sm:px-6 py-4 text-right font-medium">Price</th>
+                      <th className="px-4 sm:px-6 py-4 text-right font-medium">Action</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -664,42 +888,42 @@ export default function App() {
                           pointerEvents: isGuest && idx >= 2 ? "none" : "auto",
                         }}
                       >
-                        <td className="px-6 py-4 font-semibold" style={{ color: "var(--accent)" }}>
+                        <td className="px-4 sm:px-6 py-3.5 font-semibold" style={{ color: "var(--accent)" }}>
                           {row.Conviction_Score}
                         </td>
-                        <td className="px-6 py-4">
+                        <td className="px-4 sm:px-6 py-3.5">
                           <div className="font-semibold">{row.Company}</div>
-                          <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+                          <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
                             {row.NSE_Sym}
                           </div>
                         </td>
-                        <td className="px-6 py-4" style={{ color: "var(--ink-secondary)" }}>
+                        <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-secondary)" }}>
                           {row.Zone}
                         </td>
-                        <td className="px-6 py-4 font-medium" style={{ color: "var(--ink-secondary)" }}>
+                        <td className="px-4 sm:px-6 py-3.5 font-medium" style={{ color: "var(--ink-secondary)" }}>
                           {row.ROCE}%
                         </td>
                         {viewMode === "full" && (
                           <>
-                            <td className="px-6 py-4 text-xs" style={{ color: "var(--ink-muted)" }}>
+                            <td className="px-4 sm:px-6 py-3.5 text-xs" style={{ color: "var(--ink-muted)" }}>
                               {row.Sector || "—"}
                             </td>
-                            <td className="px-6 py-4" style={{ color: "var(--ink-muted)" }}>
+                            <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
                               {row.Debt_to_Equity ?? "—"}
                             </td>
-                            <td className="px-6 py-4" style={{ color: "var(--ink-muted)" }}>
+                            <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
                               {row.ROE != null ? `${row.ROE}%` : "—"}
                             </td>
-                            <td className="px-6 py-4" style={{ color: "var(--ink-muted)" }}>
+                            <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
                               {row.PE ?? "—"}
                             </td>
                           </>
                         )}
-                        <td className="px-6 py-4 text-right font-semibold">₹{row.Live_Price}</td>
-                        <td className="px-6 py-4 text-right">
+                        <td className="px-4 sm:px-6 py-3.5 text-right font-semibold">₹{row.Live_Price}</td>
+                        <td className="px-4 sm:px-6 py-3.5 text-right">
                           <button
                             onClick={() => jumpToForecast(row.NSE_Sym, "IN")}
-                            className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full fl-pill-active text-xs font-medium hover:opacity-85"
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full fl-pill-active text-xs font-medium"
                           >
                             Forecast <ArrowRight className="w-3 h-3" />
                           </button>
@@ -710,7 +934,7 @@ export default function App() {
                 </table>
                 {isGuest && shortlist.length > 2 && (
                   <div
-                    className="px-6 py-4 flex items-center justify-between gap-4 text-xs"
+                    className="px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-3 text-xs"
                     style={{ background: "var(--surface-muted)", borderTop: "1px solid var(--border)" }}
                   >
                     <span style={{ color: "var(--ink-muted)" }}>
@@ -728,22 +952,22 @@ export default function App() {
           {/* FORECAST LAB */}
           {page === "forecast" && (
             <div>
-              <h1 className="text-4xl font-semibold tracking-tight">Forecast Lab</h1>
-              <p className="text-sm mt-1.5 mb-6" style={{ color: "var(--ink-muted)" }}>
+              <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">Forecast Lab</h1>
+              <p className="text-xs sm:text-sm mt-1.5 mb-6" style={{ color: "var(--ink-muted)" }}>
                 1,000-path Monte Carlo cones across 1W / 1M / 1Q / 1Y for India (NSE) and US equities.
               </p>
 
-              <div className="flex flex-wrap gap-3 mb-8">
+              <div className="flex flex-wrap gap-2.5 sm:gap-3 mb-6 sm:mb-8">
                 <div className="flex p-1 rounded-full fl-pill-bar">
                   {["IN", "US"].map((m) => (
                     <button
                       key={m}
                       onClick={() => setMarket(m)}
-                      className={`fl-tab-btn px-4 py-1.5 rounded-full text-xs font-semibold ${
+                      className={`fl-tab-btn px-3.5 sm:px-4 py-1.5 rounded-full text-xs font-semibold ${
                         market === m ? "fl-pill-active" : ""
                       }`}
                     >
-                      {m === "IN" ? "India (NSE)" : "US (NYSE/NASDAQ)"}
+                      {m === "IN" ? "India (NSE)" : "US"}
                     </button>
                   ))}
                 </div>
@@ -752,12 +976,12 @@ export default function App() {
                   onChange={(e) => setSymbol(e.target.value.toUpperCase())}
                   onKeyDown={(e) => e.key === "Enter" && runForecast()}
                   placeholder="BEL, JPM, NVDA..."
-                  className="px-4 py-2 rounded-full fl-pill-bar text-sm focus:outline-none w-48"
+                  className="px-4 py-2 rounded-full fl-pill-bar text-sm focus:outline-none w-40 sm:w-48"
                   style={{ color: "var(--ink)" }}
                 />
                 <button
                   onClick={() => runForecast()}
-                  className="px-6 py-2 rounded-full fl-pill-active text-sm font-semibold hover:opacity-90"
+                  className="px-5 sm:px-6 py-2 rounded-full fl-pill-active text-sm font-semibold hover:opacity-90"
                 >
                   {fcLoading ? "Loading..." : "Analyze"}
                 </button>
@@ -777,14 +1001,14 @@ export default function App() {
                       pointerEvents: isForecastLocked ? "none" : "auto",
                     }}
                   >
-                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mb-6">
                       <KpiCard label="Price" value={`${forecast.currency}${forecast.price.toLocaleString()}`} />
                       <KpiCard label="Confluence" value={`${forecast.confluence} / 100`} accent />
                       <KpiCard label="Stop-Loss (2×ATR)" value={`${forecast.currency}${forecast.stopLoss.toLocaleString()}`} />
                       <KpiCard label="RSI (14)" value={forecast.rsi} />
                     </div>
 
-                    <div className="fl-card rounded-2xl p-5 mb-6" style={{ borderLeft: "4px solid var(--accent)" }}>
+                    <div className="fl-card rounded-2xl p-4 sm:p-5 mb-6" style={{ borderLeft: "4px solid var(--accent)" }}>
                       <p className="text-sm font-semibold mb-1">Insight — {forecast.ticker}</p>
                       <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
                         Strength: {forecast.strengths.join(" • ")}
@@ -794,9 +1018,9 @@ export default function App() {
                       </p>
                     </div>
 
-                    <div className="fl-card rounded-3xl p-6 mb-6">
+                    <div className="fl-card rounded-3xl p-4 sm:p-6 mb-6">
                       <h3 className="text-sm font-semibold mb-4">Trend Structure (Close vs 50 & 200 DMA)</h3>
-                      <div className="h-64">
+                      <div className="h-56 sm:h-64">
                         <ResponsiveContainer width="100%" height="100%">
                           <AreaChart data={forecast.series}>
                             <XAxis dataKey="date" hide />
@@ -816,8 +1040,8 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="fl-card rounded-3xl overflow-hidden">
-                      <table className="w-full text-sm">
+                    <div className="fl-card rounded-3xl overflow-x-auto">
+                      <table className="w-full text-xs sm:text-sm min-w-[460px]">
                         <thead>
                           <tr
                             className="text-[11px] uppercase tracking-wider text-left"
@@ -827,37 +1051,37 @@ export default function App() {
                               borderBottom: "1px solid var(--border)",
                             }}
                           >
-                            <th className="px-6 py-3.5 font-medium">Horizon</th>
-                            <th className="px-6 py-3.5 font-medium">Bear (P15)</th>
-                            <th className="px-6 py-3.5 font-medium">Base (P50)</th>
-                            <th className="px-6 py-3.5 font-medium">Bull (P85)</th>
-                            <th className="px-6 py-3.5 font-medium">Expected %</th>
-                            <th className="px-6 py-3.5 text-right font-medium">Prob. Positive</th>
+                            <th className="px-4 sm:px-6 py-3.5 font-medium">Horizon</th>
+                            <th className="px-4 sm:px-6 py-3.5 font-medium">Bear (P15)</th>
+                            <th className="px-4 sm:px-6 py-3.5 font-medium">Base (P50)</th>
+                            <th className="px-4 sm:px-6 py-3.5 font-medium">Bull (P85)</th>
+                            <th className="px-4 sm:px-6 py-3.5 font-medium">Expected %</th>
+                            <th className="px-4 sm:px-6 py-3.5 text-right font-medium">Prob. Positive</th>
                           </tr>
                         </thead>
                         <tbody>
                           {forecast.horizons.map((h) => (
                             <tr key={h.horizon} style={{ borderBottom: "1px solid var(--border)" }}>
-                              <td className="px-6 py-3.5 font-semibold">{h.horizon}</td>
-                              <td className="px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
+                              <td className="px-4 sm:px-6 py-3.5 font-semibold">{h.horizon}</td>
+                              <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
                                 {forecast.currency}
                                 {h.bear}
                               </td>
-                              <td className="px-6 py-3.5 font-semibold">
+                              <td className="px-4 sm:px-6 py-3.5 font-semibold">
                                 {forecast.currency}
                                 {h.base}
                               </td>
-                              <td className="px-6 py-3.5" style={{ color: "var(--ink-secondary)" }}>
+                              <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-secondary)" }}>
                                 {forecast.currency}
                                 {h.bull}
                               </td>
                               <td
-                                className="px-6 py-3.5 font-medium"
+                                className="px-4 sm:px-6 py-3.5 font-medium"
                                 style={{ color: h.expectedPct >= 0 ? "#10b981" : "var(--accent)" }}
                               >
                                 {h.expectedPct}%
                               </td>
-                              <td className="px-6 py-3.5 text-right font-semibold">{h.probPositive}%</td>
+                              <td className="px-4 sm:px-6 py-3.5 text-right font-semibold">{h.probPositive}%</td>
                             </tr>
                           ))}
                         </tbody>
@@ -973,7 +1197,7 @@ function GuestLockOverlay({ title, subtitle, onSignIn }) {
 }
 
 function LoginScreen({ theme, notice, onToggleTheme, onLogin }) {
-  const [username, setUsername] = useState("aravind");
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
 
@@ -988,8 +1212,8 @@ function LoginScreen({ theme, notice, onToggleTheme, onLogin }) {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center p-6">
-      <div className="w-full max-w-sm fl-card rounded-3xl p-8">
+    <div className="min-h-screen flex items-center justify-center p-5 sm:p-6">
+      <div className="w-full max-w-sm fl-card rounded-3xl p-6 sm:p-8">
         <div className="flex items-center justify-between mb-6">
           <div className="inline-flex items-center gap-2.5">
             <FinLogicsLogo size={32} />
@@ -998,7 +1222,7 @@ function LoginScreen({ theme, notice, onToggleTheme, onLogin }) {
                 Fin-Logics<span style={{ color: "var(--accent)" }}>+</span>
               </div>
               <div className="text-[11px] mt-0.5" style={{ color: "var(--ink-muted)" }}>
-                Structured Equity Intelligence
+                Noise out. Logic in.
               </div>
             </div>
           </div>
@@ -1033,7 +1257,7 @@ function LoginScreen({ theme, notice, onToggleTheme, onLogin }) {
             <input
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="aravind or guest"
+              placeholder="Enter username"
               className="mt-1 w-full px-4 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
               style={{ color: "var(--ink)" }}
             />
@@ -1062,8 +1286,7 @@ function LoginScreen({ theme, notice, onToggleTheme, onLogin }) {
         </form>
 
         <p className="text-[11px] mt-5 text-center" style={{ color: "var(--ink-muted)" }}>
-          Demo users: <span className="font-medium">aravind</span> / <span className="font-medium">finlogics</span> •{" "}
-          <span className="font-medium">guest</span> / <span className="font-medium">client123</span>
+          Guest preview: <span className="font-medium">guest</span> / <span className="font-medium">client123</span>
         </p>
       </div>
     </div>
@@ -1074,17 +1297,17 @@ function KpiCard({ label, value, accent, active, onClick }) {
   return (
     <button
       onClick={onClick}
-      className="fl-card rounded-3xl p-6 text-left w-full"
+      className="fl-card rounded-3xl p-4 sm:p-6 text-left w-full"
       style={{
         borderColor: active ? "var(--accent)" : undefined,
         cursor: onClick ? "pointer" : "default",
       }}
     >
-      <div className="text-[11px] uppercase tracking-wider font-medium" style={{ color: "var(--ink-muted)" }}>
+      <div className="text-[10px] sm:text-[11px] uppercase tracking-wider font-medium" style={{ color: "var(--ink-muted)" }}>
         {label}
       </div>
       <div
-        className="text-2xl font-semibold mt-1.5 tracking-tight"
+        className="text-lg sm:text-2xl font-semibold mt-1 tracking-tight"
         style={{ color: accent ? "var(--accent)" : "var(--ink)" }}
       >
         {value}
@@ -1096,58 +1319,58 @@ function KpiCard({ label, value, accent, active, onClick }) {
 function ScreenerView({ title, rows, market, viewMode, onForecast }) {
   return (
     <div>
-      <h1 className="text-4xl font-semibold tracking-tight">{title}</h1>
-      <p className="text-sm mt-1.5 mb-6" style={{ color: "var(--ink-muted)" }}>
+      <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">{title}</h1>
+      <p className="text-xs sm:text-sm mt-1.5 mb-6" style={{ color: "var(--ink-muted)" }}>
         Showing {rows.length} entries. Click any stock to open its Forecast Lab cone.
       </p>
-      <div className="fl-card rounded-3xl overflow-hidden max-h-[70vh] overflow-y-auto">
-        <table className="w-full text-sm">
+      <div className="fl-card rounded-3xl overflow-x-auto max-h-[70vh] overflow-y-auto">
+        <table className="w-full text-xs sm:text-sm min-w-[460px]">
           <thead className="sticky top-0" style={{ background: "var(--surface-solid)" }}>
             <tr
               className="text-[11px] uppercase tracking-wider text-left"
               style={{ color: "var(--ink-muted)", borderBottom: "1px solid var(--border)" }}
             >
-              <th className="px-6 py-3.5 font-medium">Company</th>
-              <th className="px-6 py-3.5 font-medium">Zone</th>
-              <th className="px-6 py-3.5 font-medium">Sector</th>
+              <th className="px-4 sm:px-6 py-3.5 font-medium">Company</th>
+              <th className="px-4 sm:px-6 py-3.5 font-medium">Zone</th>
+              <th className="px-4 sm:px-6 py-3.5 font-medium">Sector</th>
               {viewMode === "full" && (
                 <>
-                  <th className="px-6 py-3.5 font-medium">ROCE %</th>
-                  <th className="px-6 py-3.5 font-medium">P/E</th>
+                  <th className="px-4 sm:px-6 py-3.5 font-medium">ROCE %</th>
+                  <th className="px-4 sm:px-6 py-3.5 font-medium">P/E</th>
                 </>
               )}
-              <th className="px-6 py-3.5 text-right font-medium">Action</th>
+              <th className="px-4 sm:px-6 py-3.5 text-right font-medium">Action</th>
             </tr>
           </thead>
           <tbody>
             {rows.slice(0, 60).map((r, i) => (
               <tr key={i} style={{ borderBottom: "1px solid var(--border)" }}>
-                <td className="px-6 py-3.5">
+                <td className="px-4 sm:px-6 py-3.5">
                   <div className="font-semibold">{r.Company}</div>
-                  <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+                  <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
                     {r.Sym_Clean || r.Symbol}
                   </div>
                 </td>
-                <td className="px-6 py-3.5" style={{ color: "var(--ink-secondary)" }}>
+                <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-secondary)" }}>
                   {r.Zone}
                 </td>
-                <td className="px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
+                <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
                   {r.Sector}
                 </td>
                 {viewMode === "full" && (
                   <>
-                    <td className="px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
+                    <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
                       {r.ROCE != null ? `${r.ROCE}%` : "—"}
                     </td>
-                    <td className="px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
+                    <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
                       {r.PE ?? "—"}
                     </td>
                   </>
                 )}
-                <td className="px-6 py-3.5 text-right">
+                <td className="px-4 sm:px-6 py-3.5 text-right">
                   <button
                     onClick={() => onForecast(r.Sym_Clean || r.Symbol, market)}
-                    className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full fl-pill-active text-xs font-medium hover:opacity-85"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full fl-pill-active text-xs font-medium hover:opacity-85"
                   >
                     Forecast <ArrowRight className="w-3 h-3" />
                   </button>
