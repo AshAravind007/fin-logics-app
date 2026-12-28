@@ -290,3 +290,31 @@ tbody tr {
 tbody tr:hover {
   background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
+
+/* Render-inspired hover glow & smooth tab transitions */
+.fl-hover-glow {
+  transition: box-shadow 0.2s ease, border-color 0.2s ease, transform 0.15s ease;
+}
+.fl-hover-glow:hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.fl-tab-btn {
+  transition: background 0.2s ease, color 0.2s ease, transform 0.15s ease;
+}
+.fl-tab-btn:hover:not(.fl-pill-active) {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+.page-transition {
+  animation: flFadeSlide 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes flFadeSlide {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
