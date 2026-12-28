@@ -15,7 +15,7 @@ from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="Fin-Logics+ API", version="2.2")
+app = FastAPI(title="Fin-Logics+ API", version="2.3")
 
 app.add_middleware(
     CORSMiddleware,
@@ -191,12 +191,7 @@ def normalize_holdings_columns(df: pd.DataFrame) -> pd.DataFrame:
 
     for col in ("Quantity", "Avg_Price", "LTP", "Current_Value", "Invested_Value"):
         if col in df.columns:
-            # Strip ₹ signs and commas if the Excel cell was formatted as text
-            df[col] = (
-                df[col]
-                .astype(str)
-                .str.replace(r"[₹$,\s]", "", regex=True)
-            )
+            df[col] = df[col].astype(str).str.replace(r"[₹$,\s]", "", regex=True)
             df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
 
     if "Current_Value" not in df.columns:
@@ -208,9 +203,11 @@ def normalize_holdings_columns(df: pd.DataFrame) -> pd.DataFrame:
     if "Invested_Value" not in df.columns and {"Quantity", "Avg_Price"}.issubset(df.columns):
         df["Invested_Value"] = df["Quantity"] * df["Avg_Price"]
 
-    # If Current_Value is still 0 but Invested_Value exists, fall back to Invested_Value
     if "Current_Value" in df.columns and "Invested_Value" in df.columns:
         df["Current_Value"] = df["Current_Value"].where(df["Current_Value"] > 0, df["Invested_Value"])
+
+    if "Invested_Value" not in df.columns:
+        df["Invested_Value"] = df.get("Current_Value", 0.0)
 
     if "Sector" not in df.columns:
         df["Sector"] = "Diversified"
@@ -262,25 +259,36 @@ async def audit_holdings(file: UploadFile = File(...)):
 
     df = df.dropna(subset=["Symbol"]).copy()
     df["Sym_Clean"] = df["Symbol"].apply(_clean_sym)
-    if "Current_Value" not in df.columns:
-        df["Current_Value"] = 0.0
 
     holdings = []
     a_green = b_blue = d_red = 0
+    total_val = total_inv = 0.0
+
     for _, row in df.iterrows():
         val = float(row.get("Current_Value", 0) or 0)
+        inv = float(row.get("Invested_Value", 0) or 0)
+        profit = val - inv
+        profit_pct = (profit / inv * 100) if inv > 0 else 0.0
+
+        total_val += val
+        total_inv += inv
+
         if val >= 10000:
             grade = "A_Green"
             a_green += 1
         else:
             grade = "B_Blue"
             b_blue += 1
+
         holdings.append({
             "Sym_Clean": row["Sym_Clean"],
             "Sector": str(row.get("Sector") or "Diversified"),
             "Grade": grade,
             "Zone": "Neutral",
+            "Invested_Value": round(inv, 2),
             "Current_Value": round(val, 2),
+            "Profit": round(profit, 2),
+            "Profit_Pct": round(profit_pct, 1),
         })
 
     sector_df = (
@@ -290,9 +298,15 @@ async def audit_holdings(file: UploadFile = File(...)):
         .sort_values("Current_Value", ascending=False)
     )
 
+    total_profit = total_val - total_inv
+    total_profit_pct = (total_profit / total_inv * 100) if total_inv > 0 else 0.0
+
     return {
         "count": len(holdings),
-        "totalValue": round(float(sum(h["Current_Value"] for h in holdings)), 2),
+        "totalValue": round(total_val, 2),
+        "totalInvested": round(total_inv, 2),
+        "totalProfit": round(total_profit, 2),
+        "totalProfitPct": round(total_profit_pct, 1),
         "aGreen": a_green,
         "bBlue": b_blue,
         "dRed": d_red,
