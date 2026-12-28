@@ -11,6 +11,7 @@ import yfinance as yf
 from cachetools import TTLCache
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 app = FastAPI(title="Fin-Logics+ API")
@@ -18,7 +19,7 @@ app = FastAPI(title="Fin-Logics+ API")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -30,6 +31,27 @@ price_cache = TTLCache(maxsize=256, ttl=600)
 forecast_cache = TTLCache(maxsize=128, ttl=600)
 
 FALLBACK_GOLD_RATES = {"24K": 12726, "22K": 11665, "18K": 9545}
+
+
+def _flatten_yf(df: pd.DataFrame) -> pd.DataFrame:
+    """Flatten MultiIndex columns returned by newer yfinance versions."""
+    if df is None or df.empty:
+        return df
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = [c[0] for c in df.columns]
+    return df
+
+
+def _safe_float(val, default=0.0) -> float:
+    try:
+        if isinstance(val, pd.Series):
+            val = val.iloc[-1]
+        f = float(val)
+        if math.isnan(f) or math.isinf(f):
+            return default
+        return f
+    except Exception:
+        return default
 
 
 def _safe_clean_value(v):
@@ -97,7 +119,7 @@ async def get_shortlist():
     try:
         return _load_csv_records("ranked_shortlist.csv")
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Shortlist error: {str(e)} | {traceback.format_exc()[-300:]}")
+        return JSONResponse(status_code=500, content={"detail": f"Shortlist error: {str(e)}"})
 
 
 # --- CORE PICKS (IN) & US WATCHLIST (US) ---
@@ -125,7 +147,7 @@ async def get_screener(market: str):
 
         return filtered if filtered else rows
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Screener error: {str(e)} | {traceback.format_exc()[-300:]}")
+        return JSONResponse(status_code=500, content={"detail": f"Screener error: {str(e)}"})
 
 
 # --- LIVE DAILY GOLD RATES (INR/GRAM) ---
@@ -134,20 +156,21 @@ async def get_live_gold_rate():
     if "rates" in gold_cache:
         return gold_cache["rates"]
     try:
-        gold_hist = yf.Ticker("GC=F").history(period="5d")
-        inr_hist = yf.Ticker("INR=X").history(period="5d")
+        gold_hist = _flatten_yf(yf.Ticker("GC=F").history(period="5d"))
+        inr_hist = _flatten_yf(yf.Ticker("INR=X").history(period="5d"))
         if not gold_hist.empty and not inr_hist.empty:
-            usd_per_oz = float(gold_hist["Close"].iloc[-1])
-            usd_inr = float(inr_hist["Close"].iloc[-1])
-            inr_per_gram_24k = round((usd_per_oz * usd_inr) / 31.1034768)
-            rates = {
-                "24K": inr_per_gram_24k,
-                "22K": round(inr_per_gram_24k * (22 / 24)),
-                "18K": round(inr_per_gram_24k * (18 / 24)),
-                "source": "live",
-            }
-            gold_cache["rates"] = rates
-            return rates
+            usd_per_oz = _safe_float(gold_hist["Close"].iloc[-1])
+            usd_inr = _safe_float(inr_hist["Close"].iloc[-1])
+            if usd_per_oz > 0 and usd_inr > 0:
+                inr_per_gram_24k = round((usd_per_oz * usd_inr) / 31.1034768)
+                rates = {
+                    "24K": inr_per_gram_24k,
+                    "22K": round(inr_per_gram_24k * (22 / 24)),
+                    "18K": round(inr_per_gram_24k * (18 / 24)),
+                    "source": "live",
+                }
+                gold_cache["rates"] = rates
+                return rates
     except Exception:
         pass
     return {**FALLBACK_GOLD_RATES, "source": "fallback"}
@@ -161,34 +184,50 @@ async def get_live_stock_price(symbol: str):
     if ticker in price_cache:
         return price_cache[ticker]
     try:
-        hist = yf.Ticker(ticker).history(period="5d")
+        hist = _flatten_yf(yf.Ticker(ticker).history(period="5d"))
         if not hist.empty:
-            price = round(float(hist["Close"].iloc[-1]), 2)
-            result = {"symbol": clean, "ticker": ticker, "price": price}
-            price_cache[ticker] = result
-            return result
+            price = round(_safe_float(hist["Close"].iloc[-1]), 2)
+            if price > 0:
+                result = {"symbol": clean, "ticker": ticker, "price": price}
+                price_cache[ticker] = result
+                return result
     except Exception:
         pass
-    raise HTTPException(status_code=404, detail=f"Could not fetch live price for {clean}")
+    return JSONResponse(status_code=404, content={"detail": f"Could not fetch live price for {clean}"})
 
 
 # --- FORECAST LAB ---
 @app.get("/api/forecast/{market}/{symbol}")
 async def get_forecast(market: str, symbol: str):
     m = market.strip().upper()
-    clean = symbol.strip().upper().replace("NSE:", "").replace("BSE:", "").replace("NASDAQ:", "").replace("NYSE:", "")
+    clean = (
+        symbol.strip()
+        .upper()
+        .replace("NSE:", "")
+        .replace("BSE:", "")
+        .replace("NASDAQ:", "")
+        .replace("NYSE:", "")
+        .replace("NYSEARCA:", "")
+    )
     ticker = clean if (m == "US" or clean.endswith(".NS") or clean.endswith(".BO")) else f"{clean}.NS"
     cache_key = f"{m}:{ticker}"
     if cache_key in forecast_cache:
         return forecast_cache[cache_key]
 
     try:
-        df = yf.Ticker(ticker).history(period="1y")
-        if df.empty or len(df) < 20:
-            raise HTTPException(status_code=404, detail=f"No sufficient price history for {clean}")
+        df = _flatten_yf(yf.Ticker(ticker).history(period="1y"))
+        if df is None or df.empty or len(df) < 20:
+            # Fallback to yfinance.download if Ticker.history returns empty
+            df = _flatten_yf(yf.download(ticker, period="1y", progress=False))
 
-        close = df["Close"]
-        price = round(float(close.iloc[-1]), 2)
+        if df is None or df.empty or len(df) < 20:
+            return JSONResponse(status_code=404, content={"detail": f"No sufficient price history for {clean} ({ticker})"})
+
+        close = df["Close"].astype(float)
+        high = df["High"].astype(float)
+        low = df["Low"].astype(float)
+
+        price = round(_safe_float(close.iloc[-1]), 2)
         dma50_s = close.rolling(50).mean()
         dma200_s = close.rolling(200).mean()
 
@@ -196,20 +235,23 @@ async def get_forecast(market: str, symbol: str):
         gain = delta.clip(lower=0).rolling(14).mean()
         loss = (-delta.clip(upper=0)).rolling(14).mean()
         rs = gain / loss.replace(0, np.nan)
-        rsi_val = float((100 - (100 / (1 + rs))).iloc[-1])
-        rsi = round(rsi_val, 1) if not math.isnan(rsi_val) else 50.0
+        rsi_val = _safe_float((100 - (100 / (1 + rs))).iloc[-1], default=50.0)
+        rsi = round(rsi_val, 1)
 
-        high_low = df["High"] - df["Low"]
-        high_close = (df["High"] - df["Close"].shift()).abs()
-        low_close = (df["Low"] - df["Close"].shift()).abs()
+        high_low = high - low
+        high_close = (high - close.shift()).abs()
+        low_close = (low - close.shift()).abs()
         tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-        atr = float(tr.rolling(14).mean().iloc[-1])
-        stop_loss = round(max(0.0, price - 2 * atr), 2) if not math.isnan(atr) else round(price * 0.92, 2)
+        atr = _safe_float(tr.rolling(14).mean().iloc[-1], default=price * 0.04)
+        stop_loss = round(max(0.0, price - 2 * atr), 2)
+
+        d50_last = _safe_float(dma50_s.iloc[-1], default=0.0)
+        d200_last = _safe_float(dma200_s.iloc[-1], default=0.0)
 
         confluence = 50
-        if not math.isnan(float(dma50_s.iloc[-1])) and price > float(dma50_s.iloc[-1]):
+        if d50_last > 0 and price > d50_last:
             confluence += 20
-        if not math.isnan(float(dma200_s.iloc[-1])) and price > float(dma200_s.iloc[-1]):
+        if d200_last > 0 and price > d200_last:
             confluence += 15
         if 40 <= rsi <= 68:
             confluence += 15
@@ -221,11 +263,12 @@ async def get_forecast(market: str, symbol: str):
         tail = df.tail(120)
         tail_dma50 = dma50_s.tail(120)
         for idx, row in tail.iterrows():
-            d50 = tail_dma50.loc[idx]
+            d50 = _safe_float(tail_dma50.loc[idx], default=0.0)
+            date_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)[:10]
             series.append({
-                "date": idx.strftime("%Y-%m-%d"),
-                "close": round(float(row["Close"]), 2),
-                "dma50": round(float(d50), 2) if pd.notnull(d50) else None,
+                "date": date_str,
+                "close": round(_safe_float(row["Close"]), 2),
+                "dma50": round(d50, 2) if d50 > 0 else None,
             })
 
         result = {
@@ -240,10 +283,11 @@ async def get_forecast(market: str, symbol: str):
         }
         forecast_cache[cache_key] = result
         return result
-    except HTTPException:
-        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Forecast error: {str(e)}")
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"Forecast error for {clean}: {str(e)}", "trace": traceback.format_exc()[-300:]},
+        )
 
 
 # --- PORTFOLIO AUDIT (.xlsx / .csv) ---
@@ -257,7 +301,7 @@ async def audit_portfolio(file: UploadFile = File(...)):
         else:
             df = pd.read_excel(io.BytesIO(contents))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Could not read file: {str(e)}")
+        return JSONResponse(status_code=400, content={"detail": f"Could not read file: {str(e)}"})
 
     df.columns = [str(c).strip() for c in df.columns]
     cols_lower = {c.lower(): c for c in df.columns}
@@ -277,7 +321,7 @@ async def audit_portfolio(file: UploadFile = File(...)):
     sec_col = find_col(["sector", "industry"])
 
     if not sym_col:
-        raise HTTPException(status_code=400, detail="Missing Symbol/Stock column.")
+        return JSONResponse(status_code=400, content={"detail": "Missing Symbol/Stock column."})
 
     holdings = []
     sector_map = {}
@@ -289,11 +333,11 @@ async def audit_portfolio(file: UploadFile = File(...)):
         if not raw_sym or raw_sym.lower() in ("nan", "none", "total"):
             continue
         sym_clean = raw_sym.replace("NSE:", "").replace("BSE:", "").replace("-EQ", "").strip().upper()
-        qty = float(row[qty_col]) if qty_col and pd.notnull(row.get(qty_col)) else 0.0
-        avg = float(row[avg_col]) if avg_col and pd.notnull(row.get(avg_col)) else 0.0
+        qty = _safe_float(row.get(qty_col)) if qty_col else 0.0
+        avg = _safe_float(row.get(avg_col)) if avg_col else 0.0
 
-        inv = float(row[inv_col]) if inv_col and pd.notnull(row.get(inv_col)) else (qty * avg)
-        cur = float(row[cur_col]) if cur_col and pd.notnull(row.get(cur_col)) else inv
+        inv = _safe_float(row.get(inv_col)) if inv_col and pd.notnull(row.get(inv_col)) else (qty * avg)
+        cur = _safe_float(row.get(cur_col)) if cur_col and pd.notnull(row.get(cur_col)) else inv
         if cur_col and "ltp" in cur_col.lower() and qty > 0:
             cur = cur * qty
 
@@ -410,7 +454,7 @@ async def tax_optimizer(payload: TaxOptimizerRequest):
 @app.post("/api/ai/cas-xray")
 async def cas_xray(file: UploadFile = File(...), password: str = Form("")):
     if not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Please upload a valid CAS PDF file.")
+        return JSONResponse(status_code=400, content={"detail": "Please upload a valid CAS PDF file."})
 
     contents = await file.read()
     try:
@@ -427,7 +471,7 @@ async def cas_xray(file: UploadFile = File(...), password: str = Form("")):
         for folio in data.get("folios", []):
             amc = folio.get("amc", "Unknown AMC")
             for s in folio.get("schemes", []):
-                val = float(s.get("valuation", {}).get("value", 0) or 0)
+                val = _safe_float(s.get("valuation", {}).get("value", 0))
                 if val > 0:
                     total_value += val
                     schemes.append({
@@ -454,4 +498,4 @@ async def cas_xray(file: UploadFile = File(...), password: str = Form("")):
             "overlap_alerts": overlap_alerts,
         }
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to parse CAS PDF. Check password or format: {str(e)}")
+        return JSONResponse(status_code=400, content={"detail": f"Failed to parse CAS PDF: {str(e)}"})
