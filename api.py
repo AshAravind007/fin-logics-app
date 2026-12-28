@@ -1,21 +1,18 @@
-import base64
-import hashlib
-import hmac
 import io
-import json
-import os
-import re
-import time
-from typing import Optional
+import math
+import tempfile
+from pathlib import Path
+from typing import List, Optional
 
 import numpy as np
 import pandas as pd
 import yfinance as yf
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from cachetools import TTLCache
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="Fin-Logics+ API", version="2.3")
+app = FastAPI(title="Fin-Logics+ API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -25,391 +22,72 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ---------------------------------------------------------
-# 1. MULTI-USER AUTH (HMAC-signed tokens + SHA-256 hashing)
-# ---------------------------------------------------------
-SECRET_KEY = os.getenv("FL_SECRET_KEY", "fin-logics-change-this-in-render-env")
-USERS_FILE = os.path.join(os.path.dirname(__file__), "users.json")
+BASE_DIR = Path(__file__).resolve().parent
 
-
-def _hash_password(password: str) -> str:
-    return hashlib.sha256(f"{SECRET_KEY}:{password}".encode()).hexdigest()
-
-
-def _load_users() -> dict:
-    if os.path.exists(USERS_FILE):
-        with open(USERS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    admin_pass = os.getenv("FL_ADMIN_PASS", "finlogics")
-    defaults = {
-        "aravind": {
-            "name": "Aravind Sharma",
-            "role": "Portfolio Lead",
-            "password_hash": _hash_password(admin_pass),
-        },
-        "guest": {
-            "name": "Client Access",
-            "role": "Viewer",
-            "password_hash": _hash_password("client123"),
-        },
-    }
-    _save_users(defaults)
-    return defaults
-
-
-def _save_users(users: dict) -> None:
-    with open(USERS_FILE, "w", encoding="utf-8") as f:
-        json.dump(users, f, indent=2)
-
-
-def _create_token(username: str, role: str, ttl_seconds: int = 86400) -> str:
-    payload = {"sub": username, "role": role, "exp": int(time.time()) + ttl_seconds}
-    b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
-    sig = hmac.new(SECRET_KEY.encode(), b64.encode(), hashlib.sha256).hexdigest()
-    return f"{b64}.{sig}"
-
-
-def _verify_token(token: str) -> Optional[dict]:
-    try:
-        b64, sig = token.split(".", 1)
-        expected = hmac.new(SECRET_KEY.encode(), b64.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expected):
-            return None
-        padded = b64 + "=" * (-len(b64) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(padded).decode())
-        if payload.get("exp", 0) < time.time():
-            return None
-        return payload
-    except Exception:
-        return None
-
-
-class LoginRequest(BaseModel):
-    username: str
-    password: str
-
-
-class RegisterRequest(BaseModel):
-    username: str
-    name: str
-    password: str
-
-
-@app.post("/api/login")
-def login(body: LoginRequest):
-    users = _load_users()
-    uname = body.username.strip().lower()
-    record = users.get(uname)
-    if not record or record["password_hash"] != _hash_password(body.password):
-        raise HTTPException(status_code=401, detail="Invalid username or passcode.")
-    ttl = 120 if uname == "guest" else 7 * 86400
-    token = _create_token(uname, record["role"], ttl_seconds=ttl)
-    return {
-        "token": token,
-        "user": {"username": uname, "name": record["name"], "role": record["role"]},
-        "expiresIn": ttl,
-    }
-
-
-@app.post("/api/register")
-def register(body: RegisterRequest):
-    uname = re.sub(r"[^a-z0-9_]", "", body.username.strip().lower())
-    if len(uname) < 3 or len(body.password) < 6:
-        raise HTTPException(status_code=400, detail="Username >= 3 chars and password >= 6 chars required.")
-    users = _load_users()
-    if uname in users:
-        raise HTTPException(status_code=409, detail="Username already exists.")
-    users[uname] = {
-        "name": body.name.strip() or uname.title(),
-        "role": "Member",
-        "password_hash": _hash_password(body.password),
-    }
-    _save_users(users)
-    token = _create_token(uname, "Member", ttl_seconds=7 * 86400)
-    return {
-        "token": token,
-        "user": {"username": uname, "name": users[uname]["name"], "role": "Member"},
-        "expiresIn": 7 * 86400,
-    }
-
-
-@app.get("/api/me")
-def me(authorization: Optional[str] = Header(default=None)):
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing token")
-    payload = _verify_token(authorization.split(" ", 1)[1])
-    if not payload:
-        raise HTTPException(status_code=401, detail="Session expired or invalid")
-    return payload
-
-
-# ---------------------------------------------------------
-# 2. UNIVERSAL BROKER COLUMN-ALIAS MAPPER + SMART HEADER
-# ---------------------------------------------------------
-COLUMN_ALIASES = {
-    "Symbol": [
-        "symbol", "trading symbol", "tradingsymbol", "scrip", "scrip name",
-        "stock name", "stock", "ticker", "instrument", "company", "security",
-    ],
-    "Quantity": [
-        "quantity", "qty", "quantity available", "qty.", "net qty",
-        "available qty", "shares", "units", "total quantity", "holding qty",
-    ],
-    "Avg_Price": [
-        "average price", "avg price", "avg. cost", "avg cost", "buy avg",
-        "buy price", "purchase price", "cost price", "avg buy price",
-    ],
-    "LTP": [
-        "ltp", "last price", "close price", "closing price", "current price",
-        "market price", "cmp", "nav", "previous closing price", "prev close",
-        "prev. close", "close",
-    ],
-    "Current_Value": [
-        "current value", "present value", "market value", "value", "total value",
-    ],
-    "Invested_Value": [
-        "invested value", "buy value", "cost value", "invested amount", "amount invested",
-    ],
-    "Sector": ["sector", "industry", "category", "asset class"],
-}
-
-
-def normalize_holdings_columns(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    cleaned_cols = {c: re.sub(r"\s+", " ", str(c).strip().lower()) for c in df.columns}
-    rename_map = {}
-    used_targets = set()
-
-    for target, aliases in COLUMN_ALIASES.items():
-        for orig_col, norm_col in cleaned_cols.items():
-            if norm_col in aliases and target not in used_targets:
-                rename_map[orig_col] = target
-                used_targets.add(target)
-                break
-
-    df = df.rename(columns=rename_map)
-
-    for col in ("Quantity", "Avg_Price", "LTP", "Current_Value", "Invested_Value"):
-        if col in df.columns:
-            df[col] = df[col].astype(str).str.replace(r"[₹$,\s]", "", regex=True)
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
-
-    if "Current_Value" not in df.columns:
-        if {"Quantity", "LTP"}.issubset(df.columns):
-            df["Current_Value"] = df["Quantity"] * df["LTP"]
-        elif {"Quantity", "Avg_Price"}.issubset(df.columns):
-            df["Current_Value"] = df["Quantity"] * df["Avg_Price"]
-
-    if "Invested_Value" not in df.columns and {"Quantity", "Avg_Price"}.issubset(df.columns):
-        df["Invested_Value"] = df["Quantity"] * df["Avg_Price"]
-
-    if "Current_Value" in df.columns and "Invested_Value" in df.columns:
-        df["Current_Value"] = df["Current_Value"].where(df["Current_Value"] > 0, df["Invested_Value"])
-
-    if "Invested_Value" not in df.columns:
-        df["Invested_Value"] = df.get("Current_Value", 0.0)
-
-    if "Sector" not in df.columns:
-        df["Sector"] = "Diversified"
-
-    return df
-
-
-def _read_excel_smart(raw: bytes, filename: str) -> pd.DataFrame:
-    name = (filename or "").lower()
-    if name.endswith(".csv"):
-        return pd.read_csv(io.BytesIO(raw))
-
-    preview = pd.read_excel(io.BytesIO(raw), header=None, nrows=35)
-    symbol_aliases = set(COLUMN_ALIASES["Symbol"])
-
-    header_row = 0
-    for idx, row in preview.iterrows():
-        normalized = [re.sub(r"\s+", " ", str(v).strip().lower()) for v in row.values if pd.notna(v)]
-        if any(cell in symbol_aliases for cell in normalized):
-            header_row = int(idx)
-            break
-
-    return pd.read_excel(io.BytesIO(raw), header=header_row)
-
-
-def _clean_sym(val: str) -> str:
-    return re.sub(r"^(NSE:|BSE:|BOM:|NASDAQ:|NYSE:|NYSEARCA:)", "", str(val).strip().upper())
-
-
-# ---------------------------------------------------------
-# 3. AUDIT, SHORTLIST, SCREENERS & FORECAST ENDPOINTS
-# ---------------------------------------------------------
-@app.get("/api/health")
-def health():
-    return {"status": "ok", "service": "Fin-Logics+ API"}
-
-
-@app.post("/api/audit")
-async def audit_holdings(file: UploadFile = File(...)):
-    raw = await file.read()
-    df = _read_excel_smart(raw, file.filename or "")
-
-    df = normalize_holdings_columns(df)
-    if "Symbol" not in df.columns:
-        raise HTTPException(
-            status_code=400,
-            detail="Could not find a Symbol/Stock column. Supported headers: Symbol, Trading Symbol, Scrip, Stock Name, Ticker.",
-        )
-
-    df = df.dropna(subset=["Symbol"]).copy()
-    df["Sym_Clean"] = df["Symbol"].apply(_clean_sym)
-
-    holdings = []
-    a_green = b_blue = d_red = 0
-    total_val = total_inv = 0.0
-
-    for _, row in df.iterrows():
-        val = float(row.get("Current_Value", 0) or 0)
-        inv = float(row.get("Invested_Value", 0) or 0)
-        profit = val - inv
-        profit_pct = (profit / inv * 100) if inv > 0 else 0.0
-
-        total_val += val
-        total_inv += inv
-
-        if val >= 10000:
-            grade = "A_Green"
-            a_green += 1
-        else:
-            grade = "B_Blue"
-            b_blue += 1
-
-        holdings.append({
-            "Sym_Clean": row["Sym_Clean"],
-            "Sector": str(row.get("Sector") or "Diversified"),
-            "Grade": grade,
-            "Zone": "Neutral",
-            "Invested_Value": round(inv, 2),
-            "Current_Value": round(val, 2),
-            "Profit": round(profit, 2),
-            "Profit_Pct": round(profit_pct, 1),
-        })
-
-    sector_df = (
-        pd.DataFrame(holdings)
-        .groupby("Sector", as_index=False)["Current_Value"]
-        .sum()
-        .sort_values("Current_Value", ascending=False)
-    )
-
-    total_profit = total_val - total_inv
-    total_profit_pct = (total_profit / total_inv * 100) if total_inv > 0 else 0.0
-
-    return {
-        "count": len(holdings),
-        "totalValue": round(total_val, 2),
-        "totalInvested": round(total_inv, 2),
-        "totalProfit": round(total_profit, 2),
-        "totalProfitPct": round(total_profit_pct, 1),
-        "aGreen": a_green,
-        "bBlue": b_blue,
-        "dRed": d_red,
-        "sectorExposure": sector_df.to_dict(orient="records"),
-        "holdings": holdings,
-    }
-
-
-@app.get("/api/shortlist")
-def get_shortlist():
-    return []
-
-
-@app.get("/api/screener/{market}")
-def get_screener(market: str):
-    return []
-
-
-@app.get("/api/forecast/{market}/{symbol}")
-def get_forecast(market: str, symbol: str):
-    clean = _clean_sym(symbol)
-    ticker = f"{clean}.NS" if market.upper() == "IN" and not clean.endswith((".NS", ".BO")) else clean
-    currency = "₹" if market.upper() == "IN" else "$"
-
-    hist = yf.Ticker(ticker).history(period="1y")
-    if hist.empty or len(hist) < 30:
-        raise HTTPException(status_code=404, detail=f"No market data found for {ticker}")
-
-    close = hist["Close"].dropna()
-    price = float(close.iloc[-1])
-    returns = np.log(close / close.shift(1)).dropna()
-    mu = float(returns.mean())
-    sigma = float(returns.std())
-
-    dma50 = close.rolling(50).mean()
-    dma200 = close.rolling(200).mean()
-
-    delta = close.diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
-    rs = gain / loss.replace(0, np.nan)
-    rsi = float((100 - (100 / (1 + rs))).iloc[-1])
-    atr = float((hist["High"] - hist["Low"]).rolling(14).mean().iloc[-1])
-
-    rng = np.random.default_rng(42)
-    horizons = []
-    for label, days in [("1W", 5), ("1M", 21), ("1Q", 63), ("1Y", 252)]:
-        shocks = rng.normal(mu, sigma, size=(1000, days))
-        paths = price * np.exp(shocks.sum(axis=1))
-        bear, base, bull = np.percentile(paths, [15, 50, 85])
-        horizons.append({
-            "horizon": label,
-            "bear": round(float(bear), 2),
-            "base": round(float(base), 2),
-            "bull": round(float(bull), 2),
-            "expectedPct": round(((float(base) / price) - 1) * 100, 1),
-            "probPositive": round(float((paths > price).mean() * 100), 1),
-        })
-
-    series = [
-        {
-            "date": d.strftime("%Y-%m-%d"),
-            "close": round(float(c), 2),
-            "dma50": None if pd.isna(m50) else round(float(m50), 2),
-            "dma200": None if pd.isna(m200) else round(float(m200), 2),
-        }
-        for d, c, m50, m200 in zip(close.index[-120:], close.iloc[-120:], dma50.iloc[-120:], dma200.iloc[-120:])
-    ]
-
-    return {
-        "ticker": clean,
-        "currency": currency,
-        "price": round(price, 2),
-        "confluence": 72 if (price > float(dma50.iloc[-1] or 0) and 40 <= rsi <= 70) else 54,
-        "stopLoss": round(max(0.0, price - 2 * atr), 2),
-        "rsi": round(rsi, 1),
-        "strengths": ["Above 50-DMA trend"] if price > float(dma50.iloc[-1] or 0) else ["Oversold rebound zone"],
-        "risks": [f"Daily volatility ~{round(sigma * 100, 2)}%"],
-        "series": series,
-        "horizons": horizons,
-    }
-
-    from cachetools import TTLCache
-import yfinance as yf
-
-# 1-hour cache for live gold rates & 10-min cache for stock prices
 gold_cache = TTLCache(maxsize=4, ttl=3600)
 price_cache = TTLCache(maxsize=256, ttl=600)
+forecast_cache = TTLCache(maxsize=128, ttl=600)
 
 FALLBACK_GOLD_RATES = {"24K": 12726, "22K": 11665, "18K": 9545}
 
+
+def _load_csv_records(filename: str):
+    path = BASE_DIR / filename
+    if not path.exists():
+        return []
+    df = pd.read_csv(path)
+    df = df.replace([np.inf, -np.inf], np.nan)
+    df = df.where(pd.notnull(df), None)
+    return df.to_dict(orient="records")
+
+
+@app.get("/api/health")
+async def health():
+    return {"status": "ok"}
+
+
+# --- RANKED SHORTLIST ---
+@app.get("/api/shortlist")
+async def get_shortlist():
+    return _load_csv_records("ranked_shortlist.csv")
+
+
+# --- CORE PICKS (IN) & US WATCHLIST (US) ---
+@app.get("/api/screener/{market}")
+async def get_screener(market: str):
+    m = market.strip().upper()
+    rows = _load_csv_records("paisa_master_data_CLEAN.csv")
+    if not rows:
+        return []
+
+    filtered = []
+    for r in rows:
+        mkt_val = str(r.get("Market") or r.get("Country") or r.get("Exchange") or "").upper()
+        sym_val = str(r.get("Symbol") or r.get("Sym_Clean") or r.get("NSE_Sym") or "").upper()
+        if not mkt_val:
+            if m == "IN":
+                filtered.append(r)
+            elif m == "US" and any(x in sym_val for x in ["NASDAQ", "NYSE", "AMEX"]):
+                filtered.append(r)
+        elif m == "IN" and any(x in mkt_val for x in ["IN", "NSE", "BSE", "INDIA"]):
+            filtered.append(r)
+        elif m == "US" and any(x in mkt_val for x in ["US", "NASDAQ", "NYSE"]):
+            filtered.append(r)
+
+    return filtered if filtered else rows
+
+
+# --- LIVE DAILY GOLD RATES (INR/GRAM) ---
 @app.get("/api/gold-rate")
 async def get_live_gold_rate():
     if "rates" in gold_cache:
         return gold_cache["rates"]
     try:
-        # Gold Futures (USD/oz) * USD/INR -> INR per gram
         gold_hist = yf.Ticker("GC=F").history(period="5d")
         inr_hist = yf.Ticker("INR=X").history(period="5d")
         if not gold_hist.empty and not inr_hist.empty:
             usd_per_oz = float(gold_hist["Close"].iloc[-1])
             usd_inr = float(inr_hist["Close"].iloc[-1])
-            # 1 troy oz = 31.1034768 grams
             inr_per_gram_24k = round((usd_per_oz * usd_inr) / 31.1034768)
             rates = {
                 "24K": inr_per_gram_24k,
@@ -424,6 +102,7 @@ async def get_live_gold_rate():
     return {**FALLBACK_GOLD_RATES, "source": "fallback"}
 
 
+# --- LIVE STOCK PRICE ---
 @app.get("/api/price/{symbol}")
 async def get_live_stock_price(symbol: str):
     clean = symbol.strip().upper().replace("NSE:", "").replace("BSE:", "")
@@ -440,3 +119,288 @@ async def get_live_stock_price(symbol: str):
     except Exception:
         pass
     raise HTTPException(status_code=404, detail=f"Could not fetch live price for {clean}")
+
+
+# --- FORECAST LAB ---
+@app.get("/api/forecast/{market}/{symbol}")
+async def get_forecast(market: str, symbol: str):
+    m = market.strip().upper()
+    clean = symbol.strip().upper().replace("NSE:", "").replace("BSE:", "").replace("NASDAQ:", "").replace("NYSE:", "")
+    ticker = clean if (m == "US" or clean.endswith(".NS") or clean.endswith(".BO")) else f"{clean}.NS"
+    cache_key = f"{m}:{ticker}"
+    if cache_key in forecast_cache:
+        return forecast_cache[cache_key]
+
+    try:
+        df = yf.Ticker(ticker).history(period="1y")
+        if df.empty or len(df) < 20:
+            raise HTTPException(status_code=404, detail=f"No sufficient price history for {clean}")
+
+        close = df["Close"]
+        price = round(float(close.iloc[-1]), 2)
+        dma50_s = close.rolling(50).mean()
+        dma200_s = close.rolling(200).mean()
+
+        delta = close.diff()
+        gain = delta.clip(lower=0).rolling(14).mean()
+        loss = (-delta.clip(upper=0)).rolling(14).mean()
+        rs = gain / loss.replace(0, np.nan)
+        rsi_val = float((100 - (100 / (1 + rs))).iloc[-1])
+        rsi = round(rsi_val, 1) if not math.isnan(rsi_val) else 50.0
+
+        high_low = df["High"] - df["Low"]
+        high_close = (df["High"] - df["Close"].shift()).abs()
+        low_close = (df["Low"] - df["Close"].shift()).abs()
+        tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+        atr = float(tr.rolling(14).mean().iloc[-1])
+        stop_loss = round(max(0.0, price - 2 * atr), 2) if not math.isnan(atr) else round(price * 0.92, 2)
+
+        confluence = 50
+        if not math.isnan(float(dma50_s.iloc[-1])) and price > float(dma50_s.iloc[-1]):
+            confluence += 20
+        if not math.isnan(float(dma200_s.iloc[-1])) and price > float(dma200_s.iloc[-1]):
+            confluence += 15
+        if 40 <= rsi <= 68:
+            confluence += 15
+        elif rsi > 75:
+            confluence -= 10
+        confluence = max(10, min(98, confluence))
+
+        series = []
+        tail = df.tail(120)
+        tail_dma50 = dma50_s.tail(120)
+        for idx, row in tail.iterrows():
+            d50 = tail_dma50.loc[idx]
+            series.append({
+                "date": idx.strftime("%Y-%m-%d"),
+                "close": round(float(row["Close"]), 2),
+                "dma50": round(float(d50), 2) if pd.notnull(d50) else None,
+            })
+
+        result = {
+            "ticker": clean,
+            "market": m,
+            "currency": "$" if m == "US" else "₹",
+            "price": price,
+            "confluence": confluence,
+            "stopLoss": stop_loss,
+            "rsi": rsi,
+            "series": series,
+        }
+        forecast_cache[cache_key] = result
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Forecast error: {str(e)}")
+
+
+# --- PORTFOLIO AUDIT (.xlsx / .csv) ---
+@app.post("/api/audit")
+async def audit_portfolio(file: UploadFile = File(...)):
+    contents = await file.read()
+    fname = (file.filename or "").lower()
+    try:
+        if fname.endswith(".csv"):
+            df = pd.read_csv(io.BytesIO(contents))
+        else:
+            df = pd.read_excel(io.BytesIO(contents))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not read file: {str(e)}")
+
+    df.columns = [str(c).strip() for c in df.columns]
+    cols_lower = {c.lower(): c for c in df.columns}
+
+    def find_col(candidates):
+        for cand in candidates:
+            for k, orig in cols_lower.items():
+                if cand in k:
+                    return orig
+        return None
+
+    sym_col = find_col(["symbol", "stock", "scrip", "instrument", "ticker", "name"])
+    qty_col = find_col(["qty", "quantity", "units", "shares"])
+    avg_col = find_col(["avg", "buy price", "purchase price", "cost price"])
+    inv_col = find_col(["invested", "buy value", "cost value"])
+    cur_col = find_col(["current", "present value", "market value", "cur. val", "ltp"])
+    sec_col = find_col(["sector", "industry"])
+
+    if not sym_col:
+        raise HTTPException(status_code=400, detail="Missing Symbol/Stock column.")
+
+    holdings = []
+    sector_map = {}
+    total_invested = 0.0
+    total_value = 0.0
+
+    for _, row in df.iterrows():
+        raw_sym = str(row.get(sym_col, "")).strip()
+        if not raw_sym or raw_sym.lower() in ("nan", "none", "total"):
+            continue
+        sym_clean = raw_sym.replace("NSE:", "").replace("BSE:", "").replace("-EQ", "").strip().upper()
+        qty = float(row[qty_col]) if qty_col and pd.notnull(row.get(qty_col)) else 0.0
+        avg = float(row[avg_col]) if avg_col and pd.notnull(row.get(avg_col)) else 0.0
+
+        inv = float(row[inv_col]) if inv_col and pd.notnull(row.get(inv_col)) else (qty * avg)
+        cur = float(row[cur_col]) if cur_col and pd.notnull(row.get(cur_col)) else inv
+        if cur_col and "ltp" in cur_col.lower() and qty > 0:
+            cur = cur * qty
+
+        profit = cur - inv
+        profit_pct = round((profit / inv) * 100, 2) if inv > 0 else 0.0
+        sector = str(row[sec_col]).strip() if sec_col and pd.notnull(row.get(sec_col)) else "Equity"
+        grade = "A_Green" if profit_pct >= 20 else "B_Blue" if profit_pct >= 5 else "C_Yellow" if profit_pct >= -10 else "D_Red"
+
+        total_invested += inv
+        total_value += cur
+        sector_map[sector] = sector_map.get(sector, 0.0) + cur
+
+        holdings.append({
+            "Sym_Clean": sym_clean,
+            "Symbol": sym_clean,
+            "Sector": sector,
+            "Grade": grade,
+            "Qty": qty,
+            "Invested_Value": round(inv, 2),
+            "Current_Value": round(cur, 2),
+            "Profit": round(profit, 2),
+            "Profit_Pct": profit_pct,
+        })
+
+    total_profit = total_value - total_invested
+    total_profit_pct = round((total_profit / total_invested) * 100, 2) if total_invested > 0 else 0.0
+    d_red = sum(1 for h in holdings if h["Grade"] == "D_Red")
+
+    return {
+        "count": len(holdings),
+        "totalInvested": round(total_invested, 2),
+        "totalValue": round(total_value, 2),
+        "totalProfit": round(total_profit, 2),
+        "totalProfitPct": total_profit_pct,
+        "dRed": d_red,
+        "sectorExposure": [{"Sector": k, "Current_Value": round(v, 2)} for k, v in sector_map.items()],
+        "holdings": holdings,
+    }
+
+
+# --- PHASE 3: TAX-LOSS HARVESTING & LTCG/STCG OPTIMIZER ---
+class HoldingTaxItem(BaseModel):
+    symbol: str
+    invested_value: float
+    current_value: float
+    holding_days: Optional[int] = 400
+
+
+class TaxOptimizerRequest(BaseModel):
+    holdings: List[HoldingTaxItem]
+    realized_ltcg_ytd: float = 0.0
+    realized_stcg_ytd: float = 0.0
+
+
+@app.post("/api/ai/tax-optimizer")
+async def tax_optimizer(payload: TaxOptimizerRequest):
+    LTCG_EXEMPTION = 125000.0
+    LTCG_RATE = 0.125
+    STCG_RATE = 0.20
+
+    ltcg_unrealized = 0.0
+    stcg_unrealized = 0.0
+    harvest_candidates = []
+    ltcg_harvest_candidates = []
+
+    for h in payload.holdings:
+        pnl = h.current_value - h.invested_value
+        is_ltcg = (h.holding_days or 0) > 365
+        if is_ltcg:
+            if pnl >= 0:
+                ltcg_unrealized += pnl
+                ltcg_harvest_candidates.append({
+                    "symbol": h.symbol,
+                    "gain": round(pnl, 2),
+                    "holding_days": h.holding_days,
+                    "action": "Tax-gain harvest (sell & rebuy)" if pnl > 0 else "Hold",
+                })
+            else:
+                harvest_candidates.append({
+                    "symbol": h.symbol,
+                    "loss": round(pnl, 2),
+                    "type": "LTCL",
+                    "tax_saving_est": round(abs(pnl) * LTCG_RATE, 2),
+                })
+        else:
+            if pnl >= 0:
+                stcg_unrealized += pnl
+            else:
+                harvest_candidates.append({
+                    "symbol": h.symbol,
+                    "loss": round(pnl, 2),
+                    "type": "STCL",
+                    "tax_saving_est": round(abs(pnl) * STCG_RATE, 2),
+                })
+
+    remaining_exemption = max(0.0, LTCG_EXEMPTION - payload.realized_ltcg_ytd)
+    taxable_ltcg = max(0.0, (payload.realized_ltcg_ytd + ltcg_unrealized) - LTCG_EXEMPTION)
+    total_tax_if_sold_now = (taxable_ltcg * LTCG_RATE) + ((payload.realized_stcg_ytd + stcg_unrealized) * STCG_RATE)
+    total_harvestable_loss = sum(abs(c["loss"]) for c in harvest_candidates)
+
+    return {
+        "ltcg_exemption_limit": LTCG_EXEMPTION,
+        "remaining_ltcg_exemption": round(remaining_exemption, 2),
+        "ltcg_unrealized": round(ltcg_unrealized, 2),
+        "stcg_unrealized": round(stcg_unrealized, 2),
+        "estimated_tax_if_exit_all": round(total_tax_if_sold_now, 2),
+        "harvestable_loss_total": round(total_harvestable_loss, 2),
+        "loss_harvest_candidates": sorted(harvest_candidates, key=lambda x: x["loss"]),
+        "ltcg_booking_candidates": sorted(ltcg_harvest_candidates, key=lambda x: x["gain"], reverse=True)[:10],
+    }
+
+
+# --- PHASE 4: CAMS / KFINTECH CAS PDF OVERLAP X-RAY ---
+@app.post("/api/ai/cas-xray")
+async def cas_xray(file: UploadFile = File(...), password: str = Form("")):
+    if not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Please upload a valid CAS PDF file.")
+
+    contents = await file.read()
+    try:
+        import casparser
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            tmp.write(contents)
+            tmp_path = tmp.name
+
+        data = casparser.read_cas_pdf(tmp_path, password, output="dict")
+        schemes = []
+        total_value = 0.0
+
+        for folio in data.get("folios", []):
+            amc = folio.get("amc", "Unknown AMC")
+            for s in folio.get("schemes", []):
+                val = float(s.get("valuation", {}).get("value", 0) or 0)
+                if val > 0:
+                    total_value += val
+                    schemes.append({
+                        "scheme": s.get("scheme", "Unnamed Scheme"),
+                        "amc": amc,
+                        "value": round(val, 2),
+                        "isin": s.get("isin", ""),
+                    })
+
+        amc_counts = {}
+        for s in schemes:
+            amc_counts[s["amc"]] = amc_counts.get(s["amc"], 0) + 1
+
+        overlap_alerts = [
+            f"{amc}: {cnt} separate schemes held (check for overlapping underlying stocks)"
+            for amc, cnt in amc_counts.items()
+            if cnt >= 2
+        ]
+
+        return {
+            "total_mf_value": round(total_value, 2),
+            "scheme_count": len(schemes),
+            "schemes": sorted(schemes, key=lambda x: x["value"], reverse=True),
+            "overlap_alerts": overlap_alerts,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to parse CAS PDF. Check password or format: {str(e)}")
