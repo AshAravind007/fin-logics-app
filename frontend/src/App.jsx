@@ -23,7 +23,7 @@ import {
   YAxis,
 } from "recharts";
 
-const API_BASE = "http://fin-logics-app.onrender.com/api";
+const API_BASE = "https://fin-logics-app.onrender.com/api";
 
 const NAV_ITEMS = [
   { id: "audit", label: "Audit", icon: BarChart3 },
