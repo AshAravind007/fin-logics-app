@@ -707,3 +707,131 @@ function KpiCard({ label, value, accent, color }) {
     </div>
   );
 }
+
+{page === "forecast" && (
+  <div>
+    <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">Forecast Lab</h1>
+    <div className="flex flex-wrap gap-2.5 my-6">
+      <div className="flex p-1 rounded-full fl-pill-bar">
+        {["IN", "US"].map((m) => (
+          <button
+            key={m}
+            onClick={() => setMarket(m)}
+            className={`fl-tab-btn px-3.5 py-1.5 rounded-full text-xs font-semibold ${market === m ? "fl-pill-active" : ""}`}
+          >
+            {m === "IN" ? "India (NSE)" : "US"}
+          </button>
+        ))}
+      </div>
+      <input
+        value={symbol}
+        onChange={(e) => setSymbol(e.target.value.toUpperCase())}
+        onKeyDown={(e) => e.key === "Enter" && runForecast(market, symbol)}
+        placeholder="BEL, JPM, NVDA..."
+        className="px-4 py-2 rounded-full fl-pill-bar text-sm focus:outline-none w-44"
+        style={{ color: "var(--ink)" }}
+      />
+      <button onClick={() => runForecast(market, symbol)} className="px-5 py-2 rounded-full fl-pill-active text-xs font-semibold">
+        {fcLoading ? "Loading..." : "Analyze"}
+      </button>
+    </div>
+
+    {fcError && <div className="fl-card rounded-2xl p-4 text-sm mb-6" style={{ color: "var(--accent)" }}>{fcError}</div>}
+
+    {forecast && (
+      <>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mb-6">
+          <KpiCard label="Price" value={`${forecast.currency}${forecast.price.toLocaleString()}`} />
+          <KpiCard label="Confluence" value={`${forecast.confluence} / 100`} accent />
+          <KpiCard label="Stop-Loss (2×ATR)" value={`${forecast.currency}${forecast.stopLoss.toLocaleString()}`} />
+          <KpiCard label="RSI (14)" value={forecast.rsi} />
+        </div>
+        <div className="fl-card rounded-3xl p-4 sm:p-6">
+          <div className="h-64">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={forecast.series}>
+                <XAxis dataKey="date" hide />
+                <YAxis domain={["auto", "auto"]} stroke="var(--chart-grid)" fontSize={11} />
+                <Tooltip />
+                <Area type="monotone" dataKey="close" stroke="var(--chart-line)" fill="var(--chart-fill)" strokeWidth={2} />
+                <Area type="monotone" dataKey="dma50" stroke="var(--accent)" fill="none" strokeWidth={1.6} />
+                <Area type="monotone" dataKey="dma200" stroke="var(--ink-muted)" fill="none" strokeDasharray="4 4" />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      </>
+    )}
+  </div>
+)}
+
+{page === "shortlist" && (
+  <div>
+    <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight mb-6">Ranked Shortlist</h1>
+    <div className="fl-card rounded-3xl overflow-x-auto">
+      {shortlist === null ? (
+        <p className="p-8 text-xs text-center" style={{ color: "var(--ink-muted)" }}>Loading shortlist...</p>
+      ) : shortlist.length === 0 ? (
+        <p className="p-8 text-xs text-center" style={{ color: "var(--ink-muted)" }}>No shortlist rows returned by /api/shortlist yet.</p>
+      ) : (
+        <table className="w-full text-xs sm:text-sm min-w-[540px]">
+          <thead>
+            <tr className="text-[11px] uppercase text-left" style={{ color: "var(--ink-muted)", borderBottom: "1px solid var(--border)" }}>
+              <th className="px-5 py-3">Score</th>
+              <th className="px-5 py-3">Company</th>
+              <th className="px-5 py-3">Zone</th>
+              <th className="px-5 py-3 text-right">Price</th>
+              <th className="px-5 py-3 text-right">Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {shortlist.map((r, i) => (
+              <tr key={i} style={{ borderBottom: "1px solid var(--border)" }}>
+                <td className="px-5 py-3 font-semibold" style={{ color: "var(--accent)" }}>{r.Conviction_Score}</td>
+                <td className="px-5 py-3 font-semibold">{r.Company}</td>
+                <td className="px-5 py-3">{r.Zone}</td>
+                <td className="px-5 py-3 text-right">₹{r.Live_Price}</td>
+                <td className="px-5 py-3 text-right">
+                  <button onClick={() => { setMarket("IN"); setSymbol(r.NSE_Sym); setPage("forecast"); runForecast("IN", r.NSE_Sym); }} className="px-3 py-1 rounded-full fl-pill-active text-xs">Forecast</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  </div>
+)}
+
+{(page === "india" || page === "us") && (() => {
+  const rows = page === "india" ? indiaList : usList;
+  const mkt = page === "india" ? "IN" : "US";
+  return (
+    <div>
+      <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight mb-6">
+        {page === "india" ? "Core Picks Screener" : "US Watchlist"}
+      </h1>
+      <div className="fl-card rounded-3xl overflow-x-auto">
+        {rows === null ? (
+          <p className="p-8 text-xs text-center" style={{ color: "var(--ink-muted)" }}>Loading screener...</p>
+        ) : rows.length === 0 ? (
+          <p className="p-8 text-xs text-center" style={{ color: "var(--ink-muted)" }}>No rows returned by /api/screener/{mkt} yet.</p>
+        ) : (
+          <table className="w-full text-xs sm:text-sm min-w-[460px]">
+            <tbody>
+              {rows.slice(0, 60).map((r, i) => (
+                <tr key={i} style={{ borderBottom: "1px solid var(--border)" }}>
+                  <td className="px-5 py-3 font-semibold">{r.Company}</td>
+                  <td className="px-5 py-3">{r.Zone}</td>
+                  <td className="px-5 py-3 text-right">
+                    <button onClick={() => { setMarket(mkt); setSymbol(r.Sym_Clean || r.Symbol); setPage("forecast"); runForecast(mkt, r.Sym_Clean || r.Symbol); }} className="px-3 py-1 rounded-full fl-pill-active text-xs">Forecast</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  );
+})()}
