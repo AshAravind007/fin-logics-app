@@ -128,3 +128,15 @@
 button {
   -webkit-tap-highlight-color: transparent;
 }
+
+/* Remove browser focus rectangle on Recharts donut/pie slices */
+.recharts-wrapper,
+.recharts-wrapper svg,
+.recharts-wrapper *:focus,
+.recharts-surface:focus,
+.recharts-layer:focus,
+.recharts-sector:focus,
+.recharts-pie-sector:focus {
+  outline: none !important;
+  box-shadow: none !important;
+}
