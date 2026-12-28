@@ -1,6 +1,14 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { doc, getDoc, setDoc } from "firebase/firestore";
-import { db } from "./firebase";
+import {
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+} from "firebase/auth";
+import { doc, onSnapshot, setDoc } from "firebase/firestore";
+import { auth, db, googleProvider } from "./firebase";
 import {
   Activity,
   ArrowRight,
@@ -33,11 +41,6 @@ import {
 
 const API_BASE = "https://fin-logics-app.onrender.com/api";
 
-const USERS = {
-  aravind: { name: "Aravind Sharma", role: "Portfolio Lead", pass: "finlogics" },
-  guest: { name: "Client Access", role: "Viewer", pass: "client123" },
-};
-
 const GRADE_LABELS = {
   A_Green: "Core Compounder",
   B_Blue: "Growth Watch",
@@ -45,7 +48,32 @@ const GRADE_LABELS = {
   D_Red: "Review Exit",
 };
 
-const ASSET_CATEGORIES = ["Stock", "PF / EPF", "Cash / FD", "Gold", "Land / Property", "Other"];
+const ASSET_CATEGORIES = ["Gold", "FD", "PF / EPF", "Cash / Savings", "Land / Property", "Stock", "Other"];
+
+const GOLD_RATES_PER_GRAM = {
+  "24K": 12726,
+  "22K": 11665,
+  "18K": 9545,
+};
+
+const calcCurrentValue = (asset) => {
+  if (asset.category === "Gold" && Number(asset.grams) > 0) {
+    const rate = GOLD_RATES_PER_GRAM[asset.purity || "22K"] || GOLD_RATES_PER_GRAM["22K"];
+    return Math.round(Number(asset.grams) * rate);
+  }
+  if (asset.category === "FD" && Number(asset.amount) > 0 && Number(asset.rate) > 0 && asset.startDate) {
+    const years = Math.max(0, (Date.now() - new Date(asset.startDate).getTime()) / (1000 * 60 * 60 * 24 * 365.25));
+    return Math.round(Number(asset.amount) * Math.pow(1 + Number(asset.rate) / 100 / 4, 4 * years));
+  }
+  if (asset.category === "PF / EPF" && Number(asset.amount) > 0 && Number(asset.rate) > 0 && asset.startDate) {
+    const years = Math.max(0, (Date.now() - new Date(asset.startDate).getTime()) / (1000 * 60 * 60 * 24 * 365.25));
+    return Math.round(Number(asset.amount) * Math.pow(1 + Number(asset.rate) / 100, years));
+  }
+  if (asset.category === "Land / Property" && Number(asset.estimatedValue) > 0) {
+    return Number(asset.estimatedValue);
+  }
+  return Number(asset.amount || 0);
+};
 
 const formatGrade = (raw) => GRADE_LABELS[raw] || raw || "—";
 
@@ -68,56 +96,28 @@ const GUIDE_ITEMS = [
     desc: "Quality companies showing solid fundamentals worth tracking for better valuation or technical entry points.",
   },
   {
-    term: "Hold / Neutral",
-    desc: "Adequate businesses currently lacking strong upside catalysts or sitting inside a sideways consolidation zone.",
-  },
-  {
     term: "Review Exit",
     desc: "Holdings with weakening fundamentals, stretched risk, or sustained breakdown below key moving averages.",
   },
   {
-    term: "ROCE % / ROE %",
-    desc: "Return on Capital Employed & Return on Equity — measures how efficiently the company turns capital into profit.",
-  },
-  {
-    term: "D/E (Debt to Equity)",
-    desc: "Financial leverage ratio. Lower values generally indicate a safer, less debt-dependent balance sheet.",
-  },
-  {
     term: "Stop-Loss (2×ATR)",
-    desc: "Volatility-adjusted exit guard placed two Average True Ranges below price to avoid getting shaken out by normal noise.",
+    desc: "Volatility-adjusted exit guard placed two Average True Ranges below price to avoid normal market noise.",
   },
   {
     term: "P15 / P50 / P85 Cones",
     desc: "Monte Carlo probability bands: Bear (15th percentile), Base median (50th), and Bull (85th) outcomes over 1W–1Y.",
   },
+  {
+    term: "Real-Time Gold / FD / PF",
+    desc: "Gold uses approximate per-gram rates by purity; FD compounds quarterly; PF compounds annually from your start date.",
+  },
 ];
 
-// Faithful vector SVG recreation of your uploaded Fin-Logics logo (auto Light / Dark mode)
 function FinLogicsLogo({ size = 30 }) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 100 100"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      aria-label="Fin-Logics logo"
-    >
-      <path
-        d="M27.5 64.5L39.5 47.5L52.5 59.5L71.5 34.5"
-        stroke="var(--ink)"
-        strokeWidth="9.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M55.5 35.5L73.5 32.5L71.5 50.5"
-        stroke="var(--ink)"
-        strokeWidth="9.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
+    <svg width={size} height={size} viewBox="0 0 100 100" fill="none" aria-label="Fin-Logics logo">
+      <path d="M27.5 64.5L39.5 47.5L52.5 59.5L71.5 34.5" stroke="var(--ink)" strokeWidth="9.5" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M55.5 35.5L73.5 32.5L71.5 50.5" stroke="var(--ink)" strokeWidth="9.5" strokeLinecap="round" strokeLinejoin="round" />
       <circle cx="17.5" cy="74.5" r="7.5" fill="var(--accent)" />
     </svg>
   );
@@ -125,13 +125,8 @@ function FinLogicsLogo({ size = 30 }) {
 
 export default function App() {
   const [showSplash, setShowSplash] = useState(true);
-  const [user, setUser] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem("fl-user") || "null");
-    } catch {
-      return null;
-    }
-  });
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState(null);
   const [theme, setTheme] = useState(() => localStorage.getItem("fl-theme") || "light");
   const [page, setPage] = useState("audit");
   const [viewMode, setViewMode] = useState("brief");
@@ -143,28 +138,25 @@ export default function App() {
   const [usList, setUsList] = useState([]);
   const [uploading, setUploading] = useState(false);
 
-  // Interactive cross-filter state for Audit
   const [selectedSector, setSelectedSector] = useState(null);
   const [selectedGrade, setSelectedGrade] = useState(null);
 
-  // Manual Wealth & Investments (synced with Firebase Firestore)
-  const [manualAssets, setManualAssets] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem("fl-manual-assets") || "[]");
-    } catch {
-      return [];
-    }
-  });
-  const [cloudLoaded, setCloudLoaded] = useState(false);
+  // Real-time Wealth state synced with Firestore onSnapshot
+  const [manualAssets, setManualAssets] = useState([]);
   const [newAsset, setNewAsset] = useState({
-    category: "PF / EPF",
+    category: "Gold",
     name: "",
     amount: "",
+    grams: "",
+    purity: "22K",
+    rate: "7.0",
+    startDate: "",
+    estimatedValue: "",
     request: "",
   });
 
-  // Guest timer & preview limits
-  const isGuest = user?.username === "guest";
+  // Guest preview state
+  const isGuest = user?.isGuest === true;
   const [guestSecondsLeft, setGuestSecondsLeft] = useState(null);
   const [sessionExpiredMsg, setSessionExpiredMsg] = useState("");
   const [guestFcList, setGuestFcList] = useState(() => {
@@ -183,7 +175,7 @@ export default function App() {
   const [fcError, setFcError] = useState("");
 
   useEffect(() => {
-    const t = setTimeout(() => setShowSplash(false), 1600);
+    const t = setTimeout(() => setShowSplash(false), 1200);
     return () => clearTimeout(t);
   }, []);
 
@@ -192,62 +184,77 @@ export default function App() {
     localStorage.setItem("fl-theme", theme);
   }, [theme]);
 
-  // Load saved wealth entries from Firebase Firestore when user signs in
+  // Listen to Firebase Auth state
   useEffect(() => {
-    if (!user || user.username === "guest") {
-      setCloudLoaded(true);
-      return;
-    }
-    const loadFromCloud = async () => {
-      try {
-        const snap = await getDoc(doc(db, "wealth", user.username));
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      if (fbUser) {
+        setUser({
+          uid: fbUser.uid,
+          email: fbUser.email,
+          name: fbUser.displayName || fbUser.email?.split("@")[0] || "Investor",
+          isGuest: false,
+        });
+      } else {
+        setUser((prev) => (prev?.isGuest ? prev : null));
+      }
+      setAuthReady(true);
+    });
+    return () => unsub();
+  }, []);
+
+  // Real-time Firestore listener (onSnapshot) for Wealth entries
+  useEffect(() => {
+    if (!user || user.isGuest || !user.uid) return;
+    const ref = doc(db, "wealth", user.uid);
+    const unsub = onSnapshot(
+      ref,
+      (snap) => {
         if (snap.exists() && Array.isArray(snap.data().items)) {
           setManualAssets(snap.data().items);
-          localStorage.setItem("fl-manual-assets", JSON.stringify(snap.data().items));
+        } else {
+          setManualAssets([]);
         }
-      } catch (err) {
-        console.error("Firestore load error:", err);
-      } finally {
-        setCloudLoaded(true);
-      }
-    };
-    loadFromCloud();
+      },
+      (err) => console.error("Firestore onSnapshot error:", err)
+    );
+    return () => unsub();
   }, [user]);
 
-  // Auto-save wealth entries to both localStorage (instant) and Firestore (permanent)
-  useEffect(() => {
-    localStorage.setItem("fl-manual-assets", JSON.stringify(manualAssets));
-    if (!user || user.username === "guest" || !cloudLoaded) return;
-    setDoc(doc(db, "wealth", user.username), { items: manualAssets }).catch((err) =>
-      console.error("Firestore save error:", err)
-    );
-  }, [manualAssets, user, cloudLoaded]);
+  const saveWealthToCloud = async (nextItems) => {
+    setManualAssets(nextItems);
+    if (!user || user.isGuest || !user.uid) {
+      localStorage.setItem("fl-guest-wealth", JSON.stringify(nextItems));
+      return;
+    }
+    try {
+      await setDoc(doc(db, "wealth", user.uid), { items: nextItems });
+    } catch (err) {
+      console.error("Firestore save error:", err);
+      alert("Could not save to cloud: " + err.message);
+    }
+  };
 
   useEffect(() => {
-    if (!user || user.username !== "guest") {
+    if (!isGuest) {
       setGuestSecondsLeft(null);
       return;
     }
-
     const updateTimer = () => {
       const expiresAt = Number(localStorage.getItem("fl-guest-expires") || 0);
       const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
       setGuestSecondsLeft(remaining);
-
       if (remaining <= 0) {
-        localStorage.removeItem("fl-user");
         localStorage.removeItem("fl-guest-expires");
         localStorage.removeItem("fl-guest-fc");
         setUser(null);
         setGuestFcList([]);
-        setSessionExpiredMsg("Your 2-minute guest preview has ended. Sign in for full access.");
+        setSessionExpiredMsg("Your 2-minute guest preview has ended. Sign in with Google or Email for full access.");
       }
     };
-
     updateTimer();
     const id = setInterval(updateTimer, 1000);
     return () => clearInterval(id);
-  }, [user]);
+  }, [isGuest]);
 
   useEffect(() => {
     if (!user) return;
@@ -278,38 +285,56 @@ export default function App() {
     });
   }, [audit, selectedSector, selectedGrade]);
 
-  const manualTotal = useMemo(
-    () => manualAssets.reduce((sum, item) => sum + Number(item.amount || 0), 0),
-    [manualAssets]
-  );
-
-  const manualByCategory = useMemo(() => {
-    const map = {};
+  const wealthMetrics = useMemo(() => {
+    let invested = 0;
+    let current = 0;
+    const catMap = {};
     manualAssets.forEach((a) => {
-      map[a.category] = (map[a.category] || 0) + Number(a.amount || 0);
+      const inv = Number(a.amount || 0);
+      const cur = calcCurrentValue(a);
+      invested += inv;
+      current += cur;
+      catMap[a.category] = (catMap[a.category] || 0) + cur;
     });
-    return Object.entries(map).map(([name, value]) => ({ name, value }));
+    return {
+      invested,
+      current,
+      profit: current - invested,
+      profitPct: invested > 0 ? ((current - invested) / invested) * 100 : 0,
+      byCategory: Object.entries(catMap).map(([name, value]) => ({ name, value })),
+    };
   }, [manualAssets]);
 
   const handleAddManualAsset = (e) => {
     e.preventDefault();
     const amt = Number(newAsset.amount);
     if (!newAsset.name.trim() || !amt || amt <= 0) return;
-    setManualAssets((prev) => [
-      {
-        id: Date.now(),
-        category: newAsset.category,
-        name: newAsset.name.trim(),
-        amount: amt,
-        request: newAsset.request.trim(),
-      },
-      ...prev,
-    ]);
-    setNewAsset({ category: newAsset.category, name: "", amount: "", request: "" });
+    const entry = {
+      id: Date.now(),
+      category: newAsset.category,
+      name: newAsset.name.trim(),
+      amount: amt,
+      grams: newAsset.category === "Gold" ? Number(newAsset.grams || 0) : null,
+      purity: newAsset.category === "Gold" ? newAsset.purity : null,
+      rate: newAsset.category === "FD" || newAsset.category === "PF / EPF" ? Number(newAsset.rate || 0) : null,
+      startDate: newAsset.category === "FD" || newAsset.category === "PF / EPF" ? newAsset.startDate : null,
+      estimatedValue: newAsset.category === "Land / Property" ? Number(newAsset.estimatedValue || amt) : null,
+      request: newAsset.request.trim(),
+    };
+    saveWealthToCloud([entry, ...manualAssets]);
+    setNewAsset({
+      ...newAsset,
+      name: "",
+      amount: "",
+      grams: "",
+      startDate: "",
+      estimatedValue: "",
+      request: "",
+    });
   };
 
   const handleDeleteManualAsset = (id) => {
-    setManualAssets((prev) => prev.filter((item) => item.id !== id));
+    saveWealthToCloud(manualAssets.filter((item) => item.id !== id));
   };
 
   const isForecastLocked =
@@ -373,6 +398,9 @@ export default function App() {
       setAudit({
         ...data,
         totalValue: Number(data.totalValue || 0),
+        totalInvested: Number(data.totalInvested || data.totalValue || 0),
+        totalProfit: Number(data.totalProfit || 0),
+        totalProfitPct: Number(data.totalProfitPct || 0),
         sectorExposure: Array.isArray(data.sectorExposure) ? data.sectorExposure : [],
         holdings: data.holdings,
       });
@@ -387,17 +415,19 @@ export default function App() {
     }
   };
 
-  const handleLogout = () => {
-    localStorage.removeItem("fl-user");
+  const handleLogout = async () => {
     localStorage.removeItem("fl-guest-expires");
     localStorage.removeItem("fl-guest-fc");
-    setUser(null);
     setGuestFcList([]);
-    setCloudLoaded(false);
     setSessionExpiredMsg("");
+    setManualAssets([]);
+    if (!isGuest) {
+      await signOut(auth).catch(() => {});
+    }
+    setUser(null);
   };
 
-  const splashElement = showSplash ? (
+  const splashElement = showSplash || !authReady ? (
     <div className="fl-splash-overlay" aria-hidden="true">
       <div className="fl-splash-content">
         <FinLogicsLogo size={68} />
@@ -416,18 +446,12 @@ export default function App() {
           theme={theme}
           notice={sessionExpiredMsg}
           onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
-          onLogin={(loggedInUser) => {
+          onGuestLogin={() => {
             setSessionExpiredMsg("");
-            setCloudLoaded(false);
-            if (loggedInUser.username === "guest") {
-              localStorage.setItem("fl-guest-expires", String(Date.now() + 2 * 60 * 1000));
-              localStorage.removeItem("fl-guest-fc");
-              setGuestFcList([]);
-            } else {
-              localStorage.removeItem("fl-guest-expires");
-            }
-            localStorage.setItem("fl-user", JSON.stringify(loggedInUser));
-            setUser(loggedInUser);
+            localStorage.setItem("fl-guest-expires", String(Date.now() + 2 * 60 * 1000));
+            localStorage.removeItem("fl-guest-fc");
+            setGuestFcList([]);
+            setUser({ uid: "guest", name: "Guest Preview", isGuest: true });
           }}
         />
       </>
@@ -453,7 +477,6 @@ export default function App() {
           </button>
 
           <div className="flex items-center gap-1.5 sm:gap-2">
-            {/* Brief / Full Switch */}
             <div className="hidden md:flex p-0.5 rounded-full fl-pill-bar">
               {["brief", "full"].map((m) => (
                 <button
@@ -468,50 +491,26 @@ export default function App() {
               ))}
             </div>
 
-            {/* Guest Countdown */}
             {isGuest && guestSecondsLeft !== null && (
               <div
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full fl-pill-bar text-[11px] font-semibold tabular-nums"
-                style={{
-                  color: guestSecondsLeft <= 30 ? "var(--accent)" : "var(--ink)",
-                  borderColor: guestSecondsLeft <= 30 ? "var(--accent)" : undefined,
-                }}
+                style={{ color: guestSecondsLeft <= 30 ? "var(--accent)" : "var(--ink)" }}
               >
-                <span
-                  className="w-1.5 h-1.5 rounded-full animate-pulse"
-                  style={{ background: guestSecondsLeft <= 30 ? "var(--accent)" : "#10b981" }}
-                />
-                {String(Math.floor(guestSecondsLeft / 60)).padStart(2, "0")}:
-                {String(guestSecondsLeft % 60).padStart(2, "0")}
+                <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ background: guestSecondsLeft <= 30 ? "var(--accent)" : "#10b981" }} />
+                {String(Math.floor(guestSecondsLeft / 60)).padStart(2, "0")}:{String(guestSecondsLeft % 60).padStart(2, "0")}
               </div>
             )}
 
-            {/* Guide */}
-            <button
-              onClick={() => setShowGuide(true)}
-              title="Guide"
-              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full fl-pill-bar text-xs font-medium"
-              style={{ color: "var(--ink)" }}
-            >
+            <button onClick={() => setShowGuide(true)} title="Guide" className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full fl-pill-bar text-xs font-medium" style={{ color: "var(--ink)" }}>
               <BookOpen className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
               <span className="hidden sm:inline">Guide</span>
             </button>
 
-            {/* Theme */}
-            <button
-              onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
-              aria-label="Toggle theme"
-              className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center"
-              style={{ color: "var(--ink)" }}
-            >
+            <button onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))} aria-label="Toggle theme" className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center" style={{ color: "var(--ink)" }}>
               {theme === "light" ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
             </button>
 
-            {/* Broker-agnostic Upload */}
-            <label
-              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 rounded-full fl-pill-bar text-xs font-medium cursor-pointer whitespace-nowrap"
-              style={{ color: "var(--ink)" }}
-            >
+            <label className="inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 rounded-full fl-pill-bar text-xs font-medium cursor-pointer whitespace-nowrap" style={{ color: "var(--ink)" }}>
               <Upload className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
               <span className="hidden sm:inline">
                 {uploading ? "Loading..." : audit ? `${audit.count} Holdings` : "Upload .xlsx"}
@@ -519,13 +518,7 @@ export default function App() {
               <input type="file" accept=".xlsx,.xls,.csv" onChange={handleFileUpload} className="hidden" />
             </label>
 
-            {/* Sign out */}
-            <button
-              onClick={handleLogout}
-              title={`Sign out (${user.name})`}
-              className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center"
-              style={{ color: "var(--ink-muted)" }}
-            >
+            <button onClick={handleLogout} title={`Sign out (${user.name})`} className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center" style={{ color: "var(--ink-muted)" }}>
               <LogOut className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -534,7 +527,6 @@ export default function App() {
 
       {/* Main Content */}
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 sm:pt-8 pb-16">
-        {/* Scroll-friendly Nav Tabs Bar */}
         <div className="flex justify-start sm:justify-center mb-6 sm:mb-10 overflow-x-auto pb-1">
           <nav className="inline-flex items-center gap-1 p-1 sm:p-1.5 rounded-full fl-pill-bar">
             {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
@@ -556,36 +548,33 @@ export default function App() {
         </div>
 
         <div key={page} className="page-transition">
-          {/* PORTFOLIO AUDIT */}
+          {/* PORTFOLIO AUDIT WITH P&L */}
           {page === "audit" && (
             <div>
               <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">Portfolio Audit</h1>
               <p className="text-xs sm:text-sm mt-1.5 mb-6 sm:mb-8" style={{ color: "var(--ink-muted)" }}>
-                Works with Zerodha, Groww, Upstox, Angel One, Dhan & custom spreadsheets. Click any widget or slice to filter.
+                Zero broker passwords. Upload Zerodha, Groww, Upstox, Angel One, Dhan, or custom spreadsheets to see P&L and sector risk.
               </p>
 
               {!audit ? (
                 <div className="fl-card rounded-3xl p-8 sm:p-16 text-center">
-                  <div
-                    className="w-12 h-12 rounded-2xl flex items-center justify-center mx-auto mb-4"
-                    style={{ background: "color-mix(in srgb, var(--accent) 12%, transparent)" }}
-                  >
+                  <div className="w-12 h-12 rounded-2xl flex items-center justify-center mx-auto mb-4" style={{ background: "color-mix(in srgb, var(--accent) 12%, transparent)" }}>
                     <Upload className="w-6 h-6" style={{ color: "var(--accent)" }} />
                   </div>
                   <h3 className="text-base sm:text-lg font-semibold">Upload Holdings (.xlsx / .csv)</h3>
                   <p className="text-xs sm:text-sm mt-1 max-w-sm mx-auto" style={{ color: "var(--ink-muted)" }}>
-                    Click the upload icon in the top-right bar, or open the{" "}
+                    Click Upload in the top bar, or jump to{" "}
                     <button onClick={() => setPage("wealth")} className="underline font-medium" style={{ color: "var(--ink)" }}>
                       Wealth
                     </button>{" "}
-                    tab to add stocks, PF, cash, gold, or land manually.
+                    to track Gold, FD, PF, Cash & Land in real time.
                   </p>
                 </div>
               ) : (
                 <>
                   <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mb-6 sm:mb-8">
                     <KpiCard
-                      label="Broker Holdings"
+                      label="Current Value"
                       value={`₹${audit.totalValue.toLocaleString("en-IN")}`}
                       active={!selectedGrade && !selectedSector}
                       onClick={() => {
@@ -593,17 +582,11 @@ export default function App() {
                         setSelectedSector(null);
                       }}
                     />
+                    <KpiCard label="Total Invested" value={`₹${audit.totalInvested.toLocaleString("en-IN")}`} />
                     <KpiCard
-                      label="Core Compounders"
-                      value={audit.aGreen}
-                      active={selectedGrade === "A_Green"}
-                      onClick={() => setSelectedGrade((g) => (g === "A_Green" ? null : "A_Green"))}
-                    />
-                    <KpiCard
-                      label="Growth Watch"
-                      value={audit.bBlue}
-                      active={selectedGrade === "B_Blue"}
-                      onClick={() => setSelectedGrade((g) => (g === "B_Blue" ? null : "B_Blue"))}
+                      label="Total Profit / Loss"
+                      value={`${audit.totalProfit >= 0 ? "+" : ""}₹${audit.totalProfit.toLocaleString("en-IN")} (${audit.totalProfitPct}%)`}
+                      color={audit.totalProfit >= 0 ? "#10b981" : "var(--accent)"}
                     />
                     <KpiCard
                       label="Review Exit"
@@ -614,45 +597,11 @@ export default function App() {
                     />
                   </div>
 
-                  {(selectedSector || selectedGrade) && (
-                    <div className="flex flex-wrap items-center gap-2 mb-5 text-xs">
-                      <span style={{ color: "var(--ink-muted)" }}>Filtered by:</span>
-                      {selectedSector && (
-                        <button
-                          onClick={() => setSelectedSector(null)}
-                          className="inline-flex items-center gap-1 px-3 py-1 rounded-full fl-pill-active"
-                        >
-                          Sector: {selectedSector} <X className="w-3 h-3" />
-                        </button>
-                      )}
-                      {selectedGrade && (
-                        <button
-                          onClick={() => setSelectedGrade(null)}
-                          className="inline-flex items-center gap-1 px-3 py-1 rounded-full fl-pill-active"
-                        >
-                          {formatGrade(selectedGrade)} <X className="w-3 h-3" />
-                        </button>
-                      )}
-                      <button
-                        onClick={() => {
-                          setSelectedSector(null);
-                          setSelectedGrade(null);
-                        }}
-                        className="underline ml-1"
-                        style={{ color: "var(--ink-muted)" }}
-                      >
-                        Clear all
-                      </button>
-                    </div>
-                  )}
-
                   <div className="grid lg:grid-cols-2 gap-4 sm:gap-6 mb-8">
                     <div className="fl-card rounded-3xl p-5 sm:p-6">
                       <div className="flex items-center justify-between mb-4">
                         <h3 className="text-sm font-semibold">Sector Exposure (₹)</h3>
-                        <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                          Tap slice to filter
-                        </span>
+                        <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>Tap slice to filter</span>
                       </div>
                       <div className="h-56 sm:h-64">
                         <ResponsiveContainer width="100%" height="100%">
@@ -671,17 +620,14 @@ export default function App() {
                               }}
                               style={{ cursor: "pointer", outline: "none" }}
                             >
-                              {audit.sectorExposure.map((entry, idx) => {
-                                const isDimmed = selectedSector && entry.Sector !== selectedSector;
-                                return (
-                                  <Cell
-                                    key={idx}
-                                    fill={pieColors[idx % pieColors.length]}
-                                    fillOpacity={isDimmed ? 0.25 : 1}
-                                    style={{ outline: "none", cursor: "pointer" }}
-                                  />
-                                );
-                              })}
+                              {audit.sectorExposure.map((entry, idx) => (
+                                <Cell
+                                  key={idx}
+                                  fill={pieColors[idx % pieColors.length]}
+                                  fillOpacity={selectedSector && entry.Sector !== selectedSector ? 0.25 : 1}
+                                  style={{ outline: "none", cursor: "pointer" }}
+                                />
+                              ))}
                             </Pie>
                             <Tooltip contentStyle={tooltipStyle} />
                           </PieChart>
@@ -692,39 +638,40 @@ export default function App() {
                     <div className="fl-card rounded-3xl p-5 sm:p-6 overflow-x-auto max-h-80">
                       <h3 className="text-sm font-semibold mb-4 inline-flex items-center gap-2">
                         <ShieldAlert className="w-4 h-4" style={{ color: "var(--accent)" }} />
-                        Holdings Snapshot ({filteredHoldings.length})
+                        Holdings P&L ({filteredHoldings.length})
                       </h3>
-                      <table className="w-full text-xs min-w-[340px]">
+                      <table className="w-full text-xs min-w-[380px]">
                         <thead>
-                          <tr
-                            className="text-left"
-                            style={{ color: "var(--ink-muted)", borderBottom: "1px solid var(--border)" }}
-                          >
+                          <tr className="text-left" style={{ color: "var(--ink-muted)", borderBottom: "1px solid var(--border)" }}>
                             <th className="pb-2 font-medium">Symbol</th>
-                            <th className="pb-2 font-medium">Rating</th>
-                            <th className="pb-2 font-medium">Zone</th>
-                            <th className="pb-2 text-right font-medium">Value</th>
+                            <th className="pb-2 text-right font-medium">Invested</th>
+                            <th className="pb-2 text-right font-medium">Current</th>
+                            <th className="pb-2 text-right font-medium">P&L</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {filteredHoldings.map((h, i) => (
-                            <tr key={i} style={{ borderBottom: "1px solid var(--border)" }}>
-                              <td className="py-2.5 font-semibold">
-                                <button onClick={() => jumpToForecast(h.Sym_Clean, "IN")} style={{ color: "var(--ink)" }}>
-                                  {h.Sym_Clean}
-                                </button>
-                              </td>
-                              <td className="py-2.5" style={{ color: "var(--ink-secondary)" }}>
-                                {formatGrade(h.Grade)}
-                              </td>
-                              <td className="py-2.5" style={{ color: "var(--ink-muted)" }}>
-                                {h.Zone || "—"}
-                              </td>
-                              <td className="py-2.5 text-right font-medium">
-                                ₹{Number(h.Current_Value || 0).toLocaleString("en-IN")}
-                              </td>
-                            </tr>
-                          ))}
+                          {filteredHoldings.map((h, i) => {
+                            const p = Number(h.Profit || 0);
+                            const pct = Number(h.Profit_Pct || 0);
+                            return (
+                              <tr key={i} style={{ borderBottom: "1px solid var(--border)" }}>
+                                <td className="py-2.5 font-semibold">
+                                  <button onClick={() => jumpToForecast(h.Sym_Clean, "IN")} style={{ color: "var(--ink)" }}>
+                                    {h.Sym_Clean}
+                                  </button>
+                                </td>
+                                <td className="py-2.5 text-right" style={{ color: "var(--ink-muted)" }}>
+                                  ₹{Number(h.Invested_Value || 0).toLocaleString("en-IN")}
+                                </td>
+                                <td className="py-2.5 text-right font-medium">
+                                  ₹{Number(h.Current_Value || 0).toLocaleString("en-IN")}
+                                </td>
+                                <td className="py-2.5 text-right font-semibold" style={{ color: p >= 0 ? "#10b981" : "var(--accent)" }}>
+                                  {p >= 0 ? "+" : ""}₹{p.toLocaleString("en-IN")} ({pct}%)
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -734,26 +681,31 @@ export default function App() {
             </div>
           )}
 
-          {/* WEALTH & MANUAL INVESTMENTS */}
+          {/* SMART DYNAMIC WEALTH TRACKER */}
           {page === "wealth" && (
             <div>
               <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">Wealth Tracker</h1>
               <p className="text-xs sm:text-sm mt-1.5 mb-6" style={{ color: "var(--ink-muted)" }}>
-                Synced to Firebase Firestore. Add stocks, PF / EPF, cash, gold, land, or any other investment.
+                Real-time Firestore sync. Live estimates for Gold (grams/purity), FD compounding, PF accrual, and Land.
               </p>
 
-              <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4 mb-6">
-                <KpiCard label="Manual Assets" value={`₹${manualTotal.toLocaleString("en-IN")}`} accent />
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mb-6">
+                <KpiCard label="Current Wealth" value={`₹${wealthMetrics.current.toLocaleString("en-IN")}`} accent />
+                <KpiCard label="Invested" value={`₹${wealthMetrics.invested.toLocaleString("en-IN")}`} />
                 <KpiCard
-                  label="Combined Net Worth"
-                  value={`₹${((audit?.totalValue || 0) + manualTotal).toLocaleString("en-IN")}`}
+                  label="Est. Profit"
+                  value={`${wealthMetrics.profit >= 0 ? "+" : ""}₹${wealthMetrics.profit.toLocaleString("en-IN")} (${wealthMetrics.profitPct.toFixed(1)}%)`}
+                  color={wealthMetrics.profit >= 0 ? "#10b981" : "var(--accent)"}
                 />
-                <KpiCard label="Entries Tracked" value={manualAssets.length} />
+                <KpiCard
+                  label="Total Net Worth"
+                  value={`₹${((audit?.totalValue || 0) + wealthMetrics.current).toLocaleString("en-IN")}`}
+                />
               </div>
 
               <form onSubmit={handleAddManualAsset} className="fl-card rounded-3xl p-5 sm:p-6 mb-6">
                 <h3 className="text-sm font-semibold mb-4 flex items-center gap-2">
-                  <Plus className="w-4 h-4" style={{ color: "var(--accent)" }} /> Add Investment
+                  <Plus className="w-4 h-4" style={{ color: "var(--accent)" }} /> Add {newAsset.category}
                 </h3>
                 <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   <select
@@ -763,18 +715,23 @@ export default function App() {
                     style={{ color: "var(--ink)", background: "var(--surface-solid)" }}
                   >
                     {ASSET_CATEGORIES.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
+                      <option key={c} value={c}>{c}</option>
                     ))}
                   </select>
+
                   <input
                     value={newAsset.name}
                     onChange={(e) => setNewAsset({ ...newAsset, name: e.target.value })}
-                    placeholder="Name (e.g., EPF, Gold, Plot)"
+                    placeholder={
+                      newAsset.category === "Gold" ? "e.g., Gold Coin / Chain"
+                        : newAsset.category === "FD" ? "e.g., SBI FD"
+                        : newAsset.category === "Land / Property" ? "e.g., Tirunelveli Plot"
+                        : "Name / Label"
+                    }
                     className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
                     style={{ color: "var(--ink)" }}
                   />
+
                   <input
                     type="number"
                     min="1"
@@ -784,19 +741,87 @@ export default function App() {
                     className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
                     style={{ color: "var(--ink)" }}
                   />
+
+                  {newAsset.category === "Gold" && (
+                    <>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.1"
+                        value={newAsset.grams}
+                        onChange={(e) => setNewAsset({ ...newAsset, grams: e.target.value })}
+                        placeholder="Weight (grams)"
+                        className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
+                        style={{ color: "var(--ink)" }}
+                      />
+                      <select
+                        value={newAsset.purity}
+                        onChange={(e) => setNewAsset({ ...newAsset, purity: e.target.value })}
+                        className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
+                        style={{ color: "var(--ink)", background: "var(--surface-solid)" }}
+                      >
+                        <option value="22K">22K (~₹{GOLD_RATES_PER_GRAM["22K"]}/g)</option>
+                        <option value="24K">24K (~₹{GOLD_RATES_PER_GRAM["24K"]}/g)</option>
+                        <option value="18K">18K (~₹{GOLD_RATES_PER_GRAM["18K"]}/g)</option>
+                      </select>
+                    </>
+                  )}
+
+                  {(newAsset.category === "FD" || newAsset.category === "PF / EPF") && (
+                    <>
+                      <input
+                        type="number"
+                        step="0.05"
+                        value={newAsset.rate}
+                        onChange={(e) => setNewAsset({ ...newAsset, rate: e.target.value })}
+                        placeholder="Interest rate (% p.a.)"
+                        className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
+                        style={{ color: "var(--ink)" }}
+                      />
+                      <input
+                        type="date"
+                        value={newAsset.startDate}
+                        onChange={(e) => setNewAsset({ ...newAsset, startDate: e.target.value })}
+                        className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
+                        style={{ color: "var(--ink)" }}
+                      />
+                    </>
+                  )}
+
+                  {newAsset.category === "Land / Property" && (
+                    <input
+                      type="number"
+                      min="1"
+                      value={newAsset.estimatedValue}
+                      onChange={(e) => setNewAsset({ ...newAsset, estimatedValue: e.target.value })}
+                      placeholder="Est. current value (₹)"
+                      className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
+                      style={{ color: "var(--ink)" }}
+                    />
+                  )}
+
                   <input
                     value={newAsset.request}
                     onChange={(e) => setNewAsset({ ...newAsset, request: e.target.value })}
-                    placeholder="Request / note (optional)"
+                    placeholder="Note (optional)"
                     className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
                     style={{ color: "var(--ink)" }}
                   />
                 </div>
+
+                {newAsset.category === "Gold" && Number(newAsset.grams) > 0 && Number(newAsset.amount) > 0 && (
+                  <div className="mt-3 text-xs" style={{ color: "var(--ink-secondary)" }}>
+                    Estimated live value:{" "}
+                    <strong>₹{calcCurrentValue(newAsset).toLocaleString("en-IN")}</strong>{" "}
+                    (Est. P&L:{" "}
+                    <strong style={{ color: calcCurrentValue(newAsset) - Number(newAsset.amount) >= 0 ? "#10b981" : "var(--accent)" }}>
+                      ₹{(calcCurrentValue(newAsset) - Number(newAsset.amount)).toLocaleString("en-IN")}
+                    </strong>)
+                  </div>
+                )}
+
                 <div className="mt-4 flex justify-end">
-                  <button
-                    type="submit"
-                    className="px-5 py-2 rounded-full fl-pill-active text-xs font-semibold hover:opacity-90"
-                  >
+                  <button type="submit" className="px-5 py-2 rounded-full fl-pill-active text-xs font-semibold hover:opacity-90">
                     Save Investment
                   </button>
                 </div>
@@ -805,7 +830,7 @@ export default function App() {
               <div className="grid lg:grid-cols-3 gap-4 sm:gap-6">
                 <div className="fl-card rounded-3xl p-5 sm:p-6">
                   <h3 className="text-sm font-semibold mb-4">Allocation by Type</h3>
-                  {manualByCategory.length === 0 ? (
+                  {wealthMetrics.byCategory.length === 0 ? (
                     <p className="text-xs py-12 text-center" style={{ color: "var(--ink-muted)" }}>
                       Add an entry above to see your mix.
                     </p>
@@ -813,15 +838,8 @@ export default function App() {
                     <div className="h-52">
                       <ResponsiveContainer width="100%" height="100%">
                         <PieChart style={{ outline: "none" }}>
-                          <Pie
-                            data={manualByCategory}
-                            dataKey="value"
-                            nameKey="name"
-                            innerRadius={48}
-                            outerRadius={76}
-                            stroke="none"
-                          >
-                            {manualByCategory.map((_, idx) => (
+                          <Pie data={wealthMetrics.byCategory} dataKey="value" nameKey="name" innerRadius={48} outerRadius={76} stroke="none">
+                            {wealthMetrics.byCategory.map((_, idx) => (
                               <Cell key={idx} fill={pieColors[idx % pieColors.length]} style={{ outline: "none" }} />
                             ))}
                           </Pie>
@@ -833,50 +851,55 @@ export default function App() {
                 </div>
 
                 <div className="lg:col-span-2 fl-card rounded-3xl p-5 sm:p-6 overflow-x-auto">
-                  <h3 className="text-sm font-semibold mb-4">Your Entries ({manualAssets.length})</h3>
+                  <h3 className="text-sm font-semibold mb-4">Your Real-Time Entries ({manualAssets.length})</h3>
                   {manualAssets.length === 0 ? (
                     <p className="text-xs py-12 text-center" style={{ color: "var(--ink-muted)" }}>
-                      No manual investments added yet.
+                      No investments added yet.
                     </p>
                   ) : (
-                    <table className="w-full text-xs sm:text-sm min-w-[460px]">
+                    <table className="w-full text-xs sm:text-sm min-w-[500px]">
                       <thead>
-                        <tr
-                          className="text-[11px] uppercase tracking-wider text-left"
-                          style={{ color: "var(--ink-muted)", borderBottom: "1px solid var(--border)" }}
-                        >
+                        <tr className="text-[11px] uppercase tracking-wider text-left" style={{ color: "var(--ink-muted)", borderBottom: "1px solid var(--border)" }}>
                           <th className="pb-2.5 font-medium">Type</th>
                           <th className="pb-2.5 font-medium">Name</th>
-                          <th className="pb-2.5 font-medium">Request / Note</th>
                           <th className="pb-2.5 text-right font-medium">Invested</th>
+                          <th className="pb-2.5 text-right font-medium">Current</th>
+                          <th className="pb-2.5 text-right font-medium">Profit</th>
                           <th className="pb-2.5 text-right font-medium" />
                         </tr>
                       </thead>
                       <tbody>
-                        {manualAssets.map((item) => (
-                          <tr key={item.id} style={{ borderBottom: "1px solid var(--border)" }}>
-                            <td className="py-3 text-xs font-medium" style={{ color: "var(--accent)" }}>
-                              {item.category}
-                            </td>
-                            <td className="py-3 font-semibold">{item.name}</td>
-                            <td className="py-3 text-xs" style={{ color: "var(--ink-muted)" }}>
-                              {item.request || "—"}
-                            </td>
-                            <td className="py-3 text-right font-semibold">
-                              ₹{Number(item.amount).toLocaleString("en-IN")}
-                            </td>
-                            <td className="py-3 text-right">
-                              <button
-                                onClick={() => handleDeleteManualAsset(item.id)}
-                                aria-label="Delete"
-                                className="p-1.5 rounded-full hover:opacity-70"
-                                style={{ color: "var(--ink-muted)" }}
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                        {manualAssets.map((item) => {
+                          const inv = Number(item.amount || 0);
+                          const cur = calcCurrentValue(item);
+                          const prof = cur - inv;
+                          const pct = inv > 0 ? (prof / inv) * 100 : 0;
+                          return (
+                            <tr key={item.id} style={{ borderBottom: "1px solid var(--border)" }}>
+                              <td className="py-3 text-xs font-medium" style={{ color: "var(--accent)" }}>
+                                {item.category}
+                              </td>
+                              <td className="py-3 font-semibold">
+                                {item.name}
+                                {item.grams ? <span className="ml-1 text-[11px]" style={{ color: "var(--ink-muted)" }}>({item.grams}g {item.purity})</span> : null}
+                              </td>
+                              <td className="py-3 text-right" style={{ color: "var(--ink-muted)" }}>
+                                ₹{inv.toLocaleString("en-IN")}
+                              </td>
+                              <td className="py-3 text-right font-semibold">
+                                ₹{cur.toLocaleString("en-IN")}
+                              </td>
+                              <td className="py-3 text-right font-semibold" style={{ color: prof >= 0 ? "#10b981" : "var(--accent)" }}>
+                                {prof >= 0 ? "+" : ""}₹{prof.toLocaleString("en-IN")} ({pct.toFixed(1)}%)
+                              </td>
+                              <td className="py-3 text-right">
+                                <button onClick={() => handleDeleteManualAsset(item.id)} aria-label="Delete" className="p-1.5 rounded-full hover:opacity-70" style={{ color: "var(--ink-muted)" }}>
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   )}
@@ -895,78 +918,28 @@ export default function App() {
               <div className="fl-card rounded-3xl overflow-x-auto">
                 <table className="w-full text-xs sm:text-sm min-w-[560px]">
                   <thead>
-                    <tr
-                      className="text-[11px] uppercase tracking-wider text-left"
-                      style={{
-                        color: "var(--ink-muted)",
-                        background: "var(--surface-muted)",
-                        borderBottom: "1px solid var(--border)",
-                      }}
-                    >
+                    <tr className="text-[11px] uppercase tracking-wider text-left" style={{ color: "var(--ink-muted)", background: "var(--surface-muted)", borderBottom: "1px solid var(--border)" }}>
                       <th className="px-4 sm:px-6 py-4 font-medium">Score</th>
                       <th className="px-4 sm:px-6 py-4 font-medium">Company</th>
                       <th className="px-4 sm:px-6 py-4 font-medium">Zone</th>
                       <th className="px-4 sm:px-6 py-4 font-medium">ROCE %</th>
-                      {viewMode === "full" && (
-                        <>
-                          <th className="px-4 sm:px-6 py-4 font-medium">Sector</th>
-                          <th className="px-4 sm:px-6 py-4 font-medium">D/E</th>
-                          <th className="px-4 sm:px-6 py-4 font-medium">ROE %</th>
-                          <th className="px-4 sm:px-6 py-4 font-medium">P/E</th>
-                        </>
-                      )}
                       <th className="px-4 sm:px-6 py-4 text-right font-medium">Price</th>
                       <th className="px-4 sm:px-6 py-4 text-right font-medium">Action</th>
                     </tr>
                   </thead>
                   <tbody>
                     {shortlist.map((row, idx) => (
-                      <tr
-                        key={idx}
-                        style={{
-                          borderBottom: "1px solid var(--border)",
-                          filter: isGuest && idx >= 2 ? "blur(5px)" : "none",
-                          userSelect: isGuest && idx >= 2 ? "none" : "auto",
-                          pointerEvents: isGuest && idx >= 2 ? "none" : "auto",
-                        }}
-                      >
-                        <td className="px-4 sm:px-6 py-3.5 font-semibold" style={{ color: "var(--accent)" }}>
-                          {row.Conviction_Score}
-                        </td>
+                      <tr key={idx} style={{ borderBottom: "1px solid var(--border)", filter: isGuest && idx >= 2 ? "blur(5px)" : "none" }}>
+                        <td className="px-4 sm:px-6 py-3.5 font-semibold" style={{ color: "var(--accent)" }}>{row.Conviction_Score}</td>
                         <td className="px-4 sm:px-6 py-3.5">
                           <div className="font-semibold">{row.Company}</div>
-                          <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                            {row.NSE_Sym}
-                          </div>
+                          <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>{row.NSE_Sym}</div>
                         </td>
-                        <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-secondary)" }}>
-                          {row.Zone}
-                        </td>
-                        <td className="px-4 sm:px-6 py-3.5 font-medium" style={{ color: "var(--ink-secondary)" }}>
-                          {row.ROCE}%
-                        </td>
-                        {viewMode === "full" && (
-                          <>
-                            <td className="px-4 sm:px-6 py-3.5 text-xs" style={{ color: "var(--ink-muted)" }}>
-                              {row.Sector || "—"}
-                            </td>
-                            <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
-                              {row.Debt_to_Equity ?? "—"}
-                            </td>
-                            <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
-                              {row.ROE != null ? `${row.ROE}%` : "—"}
-                            </td>
-                            <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
-                              {row.PE ?? "—"}
-                            </td>
-                          </>
-                        )}
+                        <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-secondary)" }}>{row.Zone}</td>
+                        <td className="px-4 sm:px-6 py-3.5 font-medium" style={{ color: "var(--ink-secondary)" }}>{row.ROCE}%</td>
                         <td className="px-4 sm:px-6 py-3.5 text-right font-semibold">₹{row.Live_Price}</td>
                         <td className="px-4 sm:px-6 py-3.5 text-right">
-                          <button
-                            onClick={() => jumpToForecast(row.NSE_Sym, "IN")}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full fl-pill-active text-xs font-medium"
-                          >
+                          <button onClick={() => jumpToForecast(row.NSE_Sym, "IN")} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full fl-pill-active text-xs font-medium">
                             Forecast <ArrowRight className="w-3 h-3" />
                           </button>
                         </td>
@@ -974,19 +947,6 @@ export default function App() {
                     ))}
                   </tbody>
                 </table>
-                {isGuest && shortlist.length > 2 && (
-                  <div
-                    className="px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-3 text-xs"
-                    style={{ background: "var(--surface-muted)", borderTop: "1px solid var(--border)" }}
-                  >
-                    <span style={{ color: "var(--ink-muted)" }}>
-                      Showing 2 of {shortlist.length} ranked opportunities in Guest Preview.
-                    </span>
-                    <button onClick={handleLogout} className="px-4 py-1.5 rounded-full fl-pill-active font-semibold">
-                      Unlock All
-                    </button>
-                  </div>
-                )}
               </div>
             </div>
           )}
@@ -1002,13 +962,7 @@ export default function App() {
               <div className="flex flex-wrap gap-2.5 sm:gap-3 mb-6 sm:mb-8">
                 <div className="flex p-1 rounded-full fl-pill-bar">
                   {["IN", "US"].map((m) => (
-                    <button
-                      key={m}
-                      onClick={() => setMarket(m)}
-                      className={`fl-tab-btn px-3.5 sm:px-4 py-1.5 rounded-full text-xs font-semibold ${
-                        market === m ? "fl-pill-active" : ""
-                      }`}
-                    >
+                    <button key={m} onClick={() => setMarket(m)} className={`fl-tab-btn px-3.5 sm:px-4 py-1.5 rounded-full text-xs font-semibold ${market === m ? "fl-pill-active" : ""}`}>
                       {m === "IN" ? "India (NSE)" : "US"}
                     </button>
                   ))}
@@ -1021,45 +975,22 @@ export default function App() {
                   className="px-4 py-2 rounded-full fl-pill-bar text-sm focus:outline-none w-40 sm:w-48"
                   style={{ color: "var(--ink)" }}
                 />
-                <button
-                  onClick={() => runForecast()}
-                  className="px-5 sm:px-6 py-2 rounded-full fl-pill-active text-sm font-semibold hover:opacity-90"
-                >
+                <button onClick={() => runForecast()} className="px-5 sm:px-6 py-2 rounded-full fl-pill-active text-sm font-semibold hover:opacity-90">
                   {fcLoading ? "Loading..." : "Analyze"}
                 </button>
               </div>
 
-              {fcError && (
-                <div className="fl-card rounded-2xl p-4 text-sm mb-6" style={{ color: "var(--accent)" }}>
-                  {fcError}
-                </div>
-              )}
+              {fcError && <div className="fl-card rounded-2xl p-4 text-sm mb-6" style={{ color: "var(--accent)" }}>{fcError}</div>}
 
               {forecast && (
                 <div className="relative">
-                  <div
-                    style={{
-                      filter: isForecastLocked ? "blur(7px)" : "none",
-                      pointerEvents: isForecastLocked ? "none" : "auto",
-                    }}
-                  >
+                  <div style={{ filter: isForecastLocked ? "blur(7px)" : "none", pointerEvents: isForecastLocked ? "none" : "auto" }}>
                     <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mb-6">
                       <KpiCard label="Price" value={`${forecast.currency}${forecast.price.toLocaleString()}`} />
                       <KpiCard label="Confluence" value={`${forecast.confluence} / 100`} accent />
                       <KpiCard label="Stop-Loss (2×ATR)" value={`${forecast.currency}${forecast.stopLoss.toLocaleString()}`} />
                       <KpiCard label="RSI (14)" value={forecast.rsi} />
                     </div>
-
-                    <div className="fl-card rounded-2xl p-4 sm:p-5 mb-6" style={{ borderLeft: "4px solid var(--accent)" }}>
-                      <p className="text-sm font-semibold mb-1">Insight — {forecast.ticker}</p>
-                      <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
-                        Strength: {forecast.strengths.join(" • ")}
-                      </p>
-                      <p className="text-xs mt-1" style={{ color: "var(--ink-muted)" }}>
-                        Risk: {forecast.risks.join(" • ")}
-                      </p>
-                    </div>
-
                     <div className="fl-card rounded-3xl p-4 sm:p-6 mb-6">
                       <h3 className="text-sm font-semibold mb-4">Trend Structure (Close vs 50 & 200 DMA)</h3>
                       <div className="h-56 sm:h-64">
@@ -1068,66 +999,12 @@ export default function App() {
                             <XAxis dataKey="date" hide />
                             <YAxis domain={["auto", "auto"]} stroke="var(--chart-grid)" fontSize={11} />
                             <Tooltip contentStyle={tooltipStyle} />
-                            <Area
-                              type="monotone"
-                              dataKey="close"
-                              stroke="var(--chart-line)"
-                              fill="var(--chart-fill)"
-                              strokeWidth={2}
-                            />
+                            <Area type="monotone" dataKey="close" stroke="var(--chart-line)" fill="var(--chart-fill)" strokeWidth={2} />
                             <Area type="monotone" dataKey="dma50" stroke="var(--accent)" fill="none" strokeWidth={1.6} />
                             <Area type="monotone" dataKey="dma200" stroke="var(--ink-muted)" fill="none" strokeDasharray="4 4" />
                           </AreaChart>
                         </ResponsiveContainer>
                       </div>
-                    </div>
-
-                    <div className="fl-card rounded-3xl overflow-x-auto">
-                      <table className="w-full text-xs sm:text-sm min-w-[460px]">
-                        <thead>
-                          <tr
-                            className="text-[11px] uppercase tracking-wider text-left"
-                            style={{
-                              color: "var(--ink-muted)",
-                              background: "var(--surface-muted)",
-                              borderBottom: "1px solid var(--border)",
-                            }}
-                          >
-                            <th className="px-4 sm:px-6 py-3.5 font-medium">Horizon</th>
-                            <th className="px-4 sm:px-6 py-3.5 font-medium">Bear (P15)</th>
-                            <th className="px-4 sm:px-6 py-3.5 font-medium">Base (P50)</th>
-                            <th className="px-4 sm:px-6 py-3.5 font-medium">Bull (P85)</th>
-                            <th className="px-4 sm:px-6 py-3.5 font-medium">Expected %</th>
-                            <th className="px-4 sm:px-6 py-3.5 text-right font-medium">Prob. Positive</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {forecast.horizons.map((h) => (
-                            <tr key={h.horizon} style={{ borderBottom: "1px solid var(--border)" }}>
-                              <td className="px-4 sm:px-6 py-3.5 font-semibold">{h.horizon}</td>
-                              <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
-                                {forecast.currency}
-                                {h.bear}
-                              </td>
-                              <td className="px-4 sm:px-6 py-3.5 font-semibold">
-                                {forecast.currency}
-                                {h.base}
-                              </td>
-                              <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-secondary)" }}>
-                                {forecast.currency}
-                                {h.bull}
-                              </td>
-                              <td
-                                className="px-4 sm:px-6 py-3.5 font-medium"
-                                style={{ color: h.expectedPct >= 0 ? "#10b981" : "var(--accent)" }}
-                              >
-                                {h.expectedPct}%
-                              </td>
-                              <td className="px-4 sm:px-6 py-3.5 text-right font-semibold">{h.probPositive}%</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
                     </div>
                   </div>
                   {isForecastLocked && (
@@ -1157,7 +1034,7 @@ export default function App() {
               {isGuest && (
                 <GuestLockOverlay
                   title={page === "india" ? "Core Picks Locked" : "US Watchlist Locked"}
-                  subtitle="Full equity screeners and conviction zones are available to Portfolio Lead accounts."
+                  subtitle="Full equity screeners are available to signed-in accounts."
                   onSignIn={handleLogout}
                 />
               )}
@@ -1166,42 +1043,24 @@ export default function App() {
         </div>
       </main>
 
-      {/* Plain-English Guide Drawer */}
       {showGuide && (
         <div className="fixed inset-0 z-[100] flex justify-end">
           <div className="absolute inset-0 bg-black/30 backdrop-blur-sm" onClick={() => setShowGuide(false)} />
-          <div
-            className="relative w-full max-w-md h-full p-6 overflow-y-auto fl-card border-l"
-            style={{ background: "var(--surface-solid)" }}
-          >
+          <div className="relative w-full max-w-md h-full p-6 overflow-y-auto fl-card border-l" style={{ background: "var(--surface-solid)" }}>
             <div className="flex items-center justify-between mb-6">
               <div className="flex items-center gap-2.5">
                 <FinLogicsLogo size={24} />
                 <h2 className="text-lg font-semibold">Fin-Logics Guide</h2>
               </div>
-              <button
-                onClick={() => setShowGuide(false)}
-                className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center"
-              >
+              <button onClick={() => setShowGuide(false)} className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center">
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-xs mb-6" style={{ color: "var(--ink-muted)" }}>
-              Plain-English definitions for the ratings, ratios, and forecast bands used across the workspace.
-            </p>
             <div className="space-y-4">
               {GUIDE_ITEMS.map((item) => (
-                <div
-                  key={item.term}
-                  className="p-4 rounded-2xl"
-                  style={{ background: "var(--surface-muted)", border: "1px solid var(--border)" }}
-                >
-                  <div className="text-sm font-semibold mb-1" style={{ color: "var(--ink)" }}>
-                    {item.term}
-                  </div>
-                  <div className="text-xs leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                    {item.desc}
-                  </div>
+                <div key={item.term} className="p-4 rounded-2xl" style={{ background: "var(--surface-muted)", border: "1px solid var(--border)" }}>
+                  <div className="text-sm font-semibold mb-1">{item.term}</div>
+                  <div className="text-xs leading-relaxed" style={{ color: "var(--ink-secondary)" }}>{item.desc}</div>
                 </div>
               ))}
             </div>
@@ -1214,43 +1073,53 @@ export default function App() {
 
 function GuestLockOverlay({ title, subtitle, onSignIn }) {
   return (
-    <div
-      className="absolute inset-0 z-20 flex flex-col items-center justify-center p-6 text-center rounded-3xl"
-      style={{
-        background: "color-mix(in srgb, var(--bg) 55%, transparent)",
-        backdropFilter: "blur(6px)",
-        WebkitBackdropFilter: "blur(6px)",
-      }}
-    >
+    <div className="absolute inset-0 z-20 flex flex-col items-center justify-center p-6 text-center rounded-3xl" style={{ background: "color-mix(in srgb, var(--bg) 55%, transparent)", backdropFilter: "blur(6px)" }}>
       <div className="px-6 py-5 rounded-3xl fl-card max-w-xs" style={{ background: "var(--surface-solid)" }}>
-        <div className="text-xs font-semibold uppercase tracking-wider mb-1" style={{ color: "var(--accent)" }}>
-          Guest Preview
-        </div>
+        <div className="text-xs font-semibold uppercase tracking-wider mb-1" style={{ color: "var(--accent)" }}>Guest Preview</div>
         <h3 className="text-base font-semibold">{title}</h3>
-        <p className="text-xs mt-1 mb-4" style={{ color: "var(--ink-muted)" }}>
-          {subtitle}
-        </p>
-        <button onClick={onSignIn} className="px-5 py-2 rounded-full fl-pill-active text-xs font-semibold hover:opacity-90">
-          Sign in for full access
-        </button>
+        <p className="text-xs mt-1 mb-4" style={{ color: "var(--ink-muted)" }}>{subtitle}</p>
+        <button onClick={onSignIn} className="px-5 py-2 rounded-full fl-pill-active text-xs font-semibold hover:opacity-90">Sign in for full access</button>
       </div>
     </div>
   );
 }
 
-function LoginScreen({ theme, notice, onToggleTheme, onLogin }) {
-  const [username, setUsername] = useState("");
+function LoginScreen({ theme, notice, onToggleTheme, onGuestLogin }) {
+  const [isSignUp, setIsSignUp] = useState(false);
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
 
-  const submit = (e) => {
-    e.preventDefault();
-    const record = USERS[username.trim().toLowerCase()];
-    if (!record || record.pass !== password) {
-      setError("Invalid username or passcode.");
-      return;
+  const handleGoogle = async () => {
+    setError("");
+    setLoading(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      setError(err.message.replace("Firebase: ", ""));
+    } finally {
+      setLoading(false);
     }
-    onLogin({ username: username.trim().toLowerCase(), name: record.name, role: record.role });
+  };
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setError("");
+    setLoading(true);
+    try {
+      if (isSignUp) {
+        const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+        if (name.trim()) await updateProfile(cred.user, { displayName: name.trim() });
+      } else {
+        await signInWithEmailAndPassword(auth, email.trim(), password);
+      }
+    } catch (err) {
+      setError(err.message.replace("Firebase: ", ""));
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -1263,97 +1132,87 @@ function LoginScreen({ theme, notice, onToggleTheme, onLogin }) {
               <div className="text-lg font-bold tracking-tight leading-none">
                 Fin-Logics<span style={{ color: "var(--accent)" }}>+</span>
               </div>
-              <div className="text-[11px] mt-0.5" style={{ color: "var(--ink-muted)" }}>
-                Noise out. Logic in.
-              </div>
+              <div className="text-[11px] mt-0.5" style={{ color: "var(--ink-muted)" }}>Noise out. Logic in.</div>
             </div>
           </div>
-          <button
-            onClick={onToggleTheme}
-            aria-label="Toggle theme"
-            className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center"
-            style={{ color: "var(--ink)" }}
-          >
+          <button onClick={onToggleTheme} aria-label="Toggle theme" className="w-8 h-8 rounded-full fl-pill-bar inline-flex items-center justify-center">
             {theme === "light" ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
           </button>
         </div>
 
         {notice && (
-          <div
-            className="mb-4 px-3.5 py-2.5 rounded-2xl text-xs"
-            style={{
-              background: "color-mix(in srgb, var(--accent) 10%, transparent)",
-              color: "var(--accent)",
-              border: "1px solid color-mix(in srgb, var(--accent) 25%, transparent)",
-            }}
-          >
+          <div className="mb-4 px-3.5 py-2.5 rounded-2xl text-xs" style={{ background: "color-mix(in srgb, var(--accent) 10%, transparent)", color: "var(--accent)" }}>
             {notice}
           </div>
         )}
 
-        <form onSubmit={submit} className="space-y-4">
-          <div>
-            <label className="text-[11px] uppercase tracking-wider font-medium" style={{ color: "var(--ink-muted)" }}>
-              Username
-            </label>
+        <button
+          onClick={handleGoogle}
+          disabled={loading}
+          className="w-full mb-4 py-2.5 rounded-full fl-pill-bar text-sm font-medium flex items-center justify-center gap-2 hover:opacity-85"
+          style={{ color: "var(--ink)" }}
+        >
+          <span>Continue with Google</span>
+        </button>
+
+        <div className="text-center text-[11px] mb-4" style={{ color: "var(--ink-muted)" }}>or use email</div>
+
+        <form onSubmit={submit} className="space-y-3">
+          {isSignUp && (
             <input
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder="Enter username"
-              className="mt-1 w-full px-4 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Your name"
+              className="w-full px-4 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
               style={{ color: "var(--ink)" }}
             />
-          </div>
-          <div>
-            <label className="text-[11px] uppercase tracking-wider font-medium" style={{ color: "var(--ink-muted)" }}>
-              Passcode
-            </label>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
-              className="mt-1 w-full px-4 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
-              style={{ color: "var(--ink)" }}
-            />
-          </div>
-          {error && (
-            <p className="text-xs" style={{ color: "var(--accent)" }}>
-              {error}
-            </p>
           )}
-          <button type="submit" className="w-full py-2.5 rounded-full fl-pill-active text-sm font-semibold hover:opacity-90">
-            Sign in
+          <input
+            type="email"
+            required
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="Email address"
+            className="w-full px-4 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
+            style={{ color: "var(--ink)" }}
+          />
+          <input
+            type="password"
+            required
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="Password (6+ chars)"
+            className="w-full px-4 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
+            style={{ color: "var(--ink)" }}
+          />
+          {error && <p className="text-xs" style={{ color: "var(--accent)" }}>{error}</p>}
+          <button type="submit" disabled={loading} className="w-full py-2.5 rounded-full fl-pill-active text-sm font-semibold hover:opacity-90">
+            {loading ? "Please wait..." : isSignUp ? "Create Account" : "Sign in"}
           </button>
         </form>
 
-        <p className="text-[11px] mt-5 text-center" style={{ color: "var(--ink-muted)" }}>
-          Guest preview: <span className="font-medium">guest</span> / <span className="font-medium">client123</span>
-        </p>
+        <div className="mt-4 flex items-center justify-between text-[11px]" style={{ color: "var(--ink-muted)" }}>
+          <button onClick={() => setIsSignUp((v) => !v)} className="underline">
+            {isSignUp ? "Already have an account?" : "Create free account"}
+          </button>
+          <button onClick={onGuestLogin} className="underline font-medium" style={{ color: "var(--ink)" }}>
+            2-min Guest Demo
+          </button>
+        </div>
       </div>
     </div>
   );
 }
 
-function KpiCard({ label, value, accent, active, onClick }) {
+function KpiCard({ label, value, accent, active, color, onClick }) {
   return (
     <button
       onClick={onClick}
       className="fl-card rounded-3xl p-4 sm:p-6 text-left w-full"
-      style={{
-        borderColor: active ? "var(--accent)" : undefined,
-        cursor: onClick ? "pointer" : "default",
-      }}
+      style={{ borderColor: active ? "var(--accent)" : undefined, cursor: onClick ? "pointer" : "default" }}
     >
-      <div className="text-[10px] sm:text-[11px] uppercase tracking-wider font-medium" style={{ color: "var(--ink-muted)" }}>
-        {label}
-      </div>
-      <div
-        className="text-lg sm:text-2xl font-semibold mt-1 tracking-tight"
-        style={{ color: accent ? "var(--accent)" : "var(--ink)" }}
-      >
-        {value}
-      </div>
+      <div className="text-[10px] sm:text-[11px] uppercase tracking-wider font-medium" style={{ color: "var(--ink-muted)" }}>{label}</div>
+      <div className="text-lg sm:text-xl font-semibold mt-1 tracking-tight" style={{ color: color || (accent ? "var(--accent)" : "var(--ink)") }}>{value}</div>
     </button>
   );
 }
@@ -1362,16 +1221,11 @@ function ScreenerView({ title, rows, market, viewMode, onForecast }) {
   return (
     <div>
       <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">{title}</h1>
-      <p className="text-xs sm:text-sm mt-1.5 mb-6" style={{ color: "var(--ink-muted)" }}>
-        Showing {rows.length} entries. Click any stock to open its Forecast Lab cone.
-      </p>
+      <p className="text-xs sm:text-sm mt-1.5 mb-6" style={{ color: "var(--ink-muted)" }}>Showing {rows.length} entries.</p>
       <div className="fl-card rounded-3xl overflow-x-auto max-h-[70vh] overflow-y-auto">
         <table className="w-full text-xs sm:text-sm min-w-[460px]">
           <thead className="sticky top-0" style={{ background: "var(--surface-solid)" }}>
-            <tr
-              className="text-[11px] uppercase tracking-wider text-left"
-              style={{ color: "var(--ink-muted)", borderBottom: "1px solid var(--border)" }}
-            >
+            <tr className="text-[11px] uppercase tracking-wider text-left" style={{ color: "var(--ink-muted)", borderBottom: "1px solid var(--border)" }}>
               <th className="px-4 sm:px-6 py-3.5 font-medium">Company</th>
               <th className="px-4 sm:px-6 py-3.5 font-medium">Zone</th>
               <th className="px-4 sm:px-6 py-3.5 font-medium">Sector</th>
@@ -1389,31 +1243,18 @@ function ScreenerView({ title, rows, market, viewMode, onForecast }) {
               <tr key={i} style={{ borderBottom: "1px solid var(--border)" }}>
                 <td className="px-4 sm:px-6 py-3.5">
                   <div className="font-semibold">{r.Company}</div>
-                  <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                    {r.Sym_Clean || r.Symbol}
-                  </div>
+                  <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>{r.Sym_Clean || r.Symbol}</div>
                 </td>
-                <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-secondary)" }}>
-                  {r.Zone}
-                </td>
-                <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
-                  {r.Sector}
-                </td>
+                <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-secondary)" }}>{r.Zone}</td>
+                <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>{r.Sector}</td>
                 {viewMode === "full" && (
                   <>
-                    <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
-                      {r.ROCE != null ? `${r.ROCE}%` : "—"}
-                    </td>
-                    <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>
-                      {r.PE ?? "—"}
-                    </td>
+                    <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>{r.ROCE != null ? `${r.ROCE}%` : "—"}</td>
+                    <td className="px-4 sm:px-6 py-3.5" style={{ color: "var(--ink-muted)" }}>{r.PE ?? "—"}</td>
                   </>
                 )}
                 <td className="px-4 sm:px-6 py-3.5 text-right">
-                  <button
-                    onClick={() => onForecast(r.Sym_Clean || r.Symbol, market)}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full fl-pill-active text-xs font-medium hover:opacity-85"
-                  >
+                  <button onClick={() => onForecast(r.Sym_Clean || r.Symbol, market)} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full fl-pill-active text-xs font-medium hover:opacity-85">
                     Forecast <ArrowRight className="w-3 h-3" />
                   </button>
                 </td>
