@@ -15,7 +15,7 @@ from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="Fin-Logics+ API", version="2.0")
+app = FastAPI(title="Fin-Logics+ API", version="2.1")
 
 app.add_middleware(
     CORSMiddleware,
@@ -40,7 +40,6 @@ def _load_users() -> dict:
     if os.path.exists(USERS_FILE):
         with open(USERS_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
-    # Seed default users on first run (override password via Render env var if desired)
     admin_pass = os.getenv("FL_ADMIN_PASS", "finlogics")
     defaults = {
         "aravind": {
@@ -103,7 +102,6 @@ def login(body: LoginRequest):
     record = users.get(uname)
     if not record or record["password_hash"] != _hash_password(body.password):
         raise HTTPException(status_code=401, detail="Invalid username or passcode.")
-    # Guest tokens expire automatically in 2 minutes (120 seconds)
     ttl = 120 if uname == "guest" else 7 * 86400
     token = _create_token(uname, record["role"], ttl_seconds=ttl)
     return {
@@ -146,7 +144,7 @@ def me(authorization: Optional[str] = Header(default=None)):
 
 
 # ---------------------------------------------------------
-# 2. UNIVERSAL BROKER COLUMN-ALIAS MAPPER
+# 2. UNIVERSAL BROKER COLUMN-ALIAS MAPPER + SMART HEADER
 # ---------------------------------------------------------
 COLUMN_ALIASES = {
     "Symbol": [
@@ -173,6 +171,24 @@ COLUMN_ALIASES = {
     ],
     "Sector": ["sector", "industry", "category", "asset class"],
 }
+
+
+def _read_excel_smart(raw: bytes, filename: str) -> pd.DataFrame:
+    name = (filename or "").lower()
+    if name.endswith(".csv"):
+        return pd.read_csv(io.BytesIO(raw))
+
+    preview = pd.read_excel(io.BytesIO(raw), header=None, nrows=35)
+    symbol_aliases = set(COLUMN_ALIASES["Symbol"])
+
+    header_row = 0
+    for idx, row in preview.iterrows():
+        normalized = [re.sub(r"\s+", " ", str(v).strip().lower()) for v in row.values if pd.notna(v)]
+        if any(cell in symbol_aliases for cell in normalized):
+            header_row = int(idx)
+            break
+
+    return pd.read_excel(io.BytesIO(raw), header=header_row)
 
 
 def normalize_holdings_columns(df: pd.DataFrame) -> pd.DataFrame:
@@ -219,11 +235,7 @@ def health():
 @app.post("/api/audit")
 async def audit_holdings(file: UploadFile = File(...)):
     raw = await file.read()
-    name = (file.filename or "").lower()
-    if name.endswith(".csv"):
-        df = pd.read_csv(io.BytesIO(raw))
-    else:
-        df = pd.read_excel(io.BytesIO(raw))
+    df = _read_excel_smart(raw, file.filename or "")
 
     df = normalize_holdings_columns(df)
     if "Symbol" not in df.columns:
@@ -237,16 +249,15 @@ async def audit_holdings(file: UploadFile = File(...)):
     if "Current_Value" not in df.columns:
         df["Current_Value"] = 0.0
 
-    # Placeholder scoring fallback (preserves structure if master CSVs aren't attached)
     holdings = []
     a_green = b_blue = d_red = 0
     for _, row in df.iterrows():
         val = float(row.get("Current_Value", 0) or 0)
-        grade = "B_Blue"
         if val >= 10000:
             grade = "A_Green"
             a_green += 1
         else:
+            grade = "B_Blue"
             b_blue += 1
         holdings.append({
             "Sym_Clean": row["Sym_Clean"],
