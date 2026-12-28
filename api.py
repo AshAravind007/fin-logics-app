@@ -15,7 +15,7 @@ from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="Fin-Logics+ API", version="2.1")
+app = FastAPI(title="Fin-Logics+ API", version="2.2")
 
 app.add_middleware(
     CORSMiddleware,
@@ -153,7 +153,7 @@ COLUMN_ALIASES = {
     ],
     "Quantity": [
         "quantity", "qty", "quantity available", "qty.", "net qty",
-        "available qty", "shares", "units", "total quantity",
+        "available qty", "shares", "units", "total quantity", "holding qty",
     ],
     "Avg_Price": [
         "average price", "avg price", "avg. cost", "avg cost", "buy avg",
@@ -161,7 +161,8 @@ COLUMN_ALIASES = {
     ],
     "LTP": [
         "ltp", "last price", "close price", "closing price", "current price",
-        "market price", "cmp", "nav",
+        "market price", "cmp", "nav", "previous closing price", "prev close",
+        "prev. close", "close",
     ],
     "Current_Value": [
         "current value", "present value", "market value", "value", "total value",
@@ -171,24 +172,6 @@ COLUMN_ALIASES = {
     ],
     "Sector": ["sector", "industry", "category", "asset class"],
 }
-
-
-def _read_excel_smart(raw: bytes, filename: str) -> pd.DataFrame:
-    name = (filename or "").lower()
-    if name.endswith(".csv"):
-        return pd.read_csv(io.BytesIO(raw))
-
-    preview = pd.read_excel(io.BytesIO(raw), header=None, nrows=35)
-    symbol_aliases = set(COLUMN_ALIASES["Symbol"])
-
-    header_row = 0
-    for idx, row in preview.iterrows():
-        normalized = [re.sub(r"\s+", " ", str(v).strip().lower()) for v in row.values if pd.notna(v)]
-        if any(cell in symbol_aliases for cell in normalized):
-            header_row = int(idx)
-            break
-
-    return pd.read_excel(io.BytesIO(raw), header=header_row)
 
 
 def normalize_holdings_columns(df: pd.DataFrame) -> pd.DataFrame:
@@ -208,16 +191,49 @@ def normalize_holdings_columns(df: pd.DataFrame) -> pd.DataFrame:
 
     for col in ("Quantity", "Avg_Price", "LTP", "Current_Value", "Invested_Value"):
         if col in df.columns:
+            # Strip ₹ signs and commas if the Excel cell was formatted as text
+            df[col] = (
+                df[col]
+                .astype(str)
+                .str.replace(r"[₹$,\s]", "", regex=True)
+            )
             df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
 
-    if "Current_Value" not in df.columns and {"Quantity", "LTP"}.issubset(df.columns):
-        df["Current_Value"] = df["Quantity"] * df["LTP"]
+    if "Current_Value" not in df.columns:
+        if {"Quantity", "LTP"}.issubset(df.columns):
+            df["Current_Value"] = df["Quantity"] * df["LTP"]
+        elif {"Quantity", "Avg_Price"}.issubset(df.columns):
+            df["Current_Value"] = df["Quantity"] * df["Avg_Price"]
+
     if "Invested_Value" not in df.columns and {"Quantity", "Avg_Price"}.issubset(df.columns):
         df["Invested_Value"] = df["Quantity"] * df["Avg_Price"]
+
+    # If Current_Value is still 0 but Invested_Value exists, fall back to Invested_Value
+    if "Current_Value" in df.columns and "Invested_Value" in df.columns:
+        df["Current_Value"] = df["Current_Value"].where(df["Current_Value"] > 0, df["Invested_Value"])
+
     if "Sector" not in df.columns:
         df["Sector"] = "Diversified"
 
     return df
+
+
+def _read_excel_smart(raw: bytes, filename: str) -> pd.DataFrame:
+    name = (filename or "").lower()
+    if name.endswith(".csv"):
+        return pd.read_csv(io.BytesIO(raw))
+
+    preview = pd.read_excel(io.BytesIO(raw), header=None, nrows=35)
+    symbol_aliases = set(COLUMN_ALIASES["Symbol"])
+
+    header_row = 0
+    for idx, row in preview.iterrows():
+        normalized = [re.sub(r"\s+", " ", str(v).strip().lower()) for v in row.values if pd.notna(v)]
+        if any(cell in symbol_aliases for cell in normalized):
+            header_row = int(idx)
+            break
+
+    return pd.read_excel(io.BytesIO(raw), header=header_row)
 
 
 def _clean_sym(val: str) -> str:
