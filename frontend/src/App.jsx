@@ -9,6 +9,7 @@ import {
 } from "firebase/auth";
 import { doc, onSnapshot, setDoc } from "firebase/firestore";
 import { auth, db, googleProvider } from "./firebase";
+import TaxAndCasLab from "./TaxAndCasLab";
 import {
   Activity,
   ArrowRight,
@@ -20,12 +21,14 @@ import {
   Moon,
   Plus,
   Printer,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
   Sun,
   Trash2,
   TrendingUp,
   Upload,
+  Users,
   Wallet,
   X,
 } from "lucide-react";
@@ -50,31 +53,61 @@ const GRADE_LABELS = {
   D_Red: "Review Exit",
 };
 
-const ASSET_CATEGORIES = ["Gold", "FD", "PF / EPF", "Cash / Savings", "Land / Property", "Stock", "Other"];
+const ASSET_CATEGORIES = ["Gold", "Stock", "PF / EPF", "FD", "Cash / Savings", "Land / Property", "Other"];
+const FAMILY_PROFILES = ["Self", "Spouse", "Parents"];
 
-const GOLD_RATES_PER_GRAM = {
+const DEFAULT_GOLD_RATES = {
   "24K": 12726,
   "22K": 11665,
   "18K": 9545,
 };
 
-const calcCurrentValue = (asset) => {
+const calcYearsSince = (dateStr) => {
+  if (!dateStr) return 0;
+  return Math.max(0, (Date.now() - new Date(dateStr).getTime()) / (1000 * 60 * 60 * 24 * 365.25));
+};
+
+const calcCurrentValue = (asset, goldRates = DEFAULT_GOLD_RATES) => {
   if (asset.category === "Gold" && Number(asset.grams) > 0) {
-    const rate = GOLD_RATES_PER_GRAM[asset.purity || "22K"] || GOLD_RATES_PER_GRAM["22K"];
+    const customRate = Number(asset.customRate || 0);
+    const rate = customRate > 0 ? customRate : goldRates[asset.purity || "22K"] || goldRates["22K"];
     return Math.round(Number(asset.grams) * rate);
   }
+  if (asset.category === "Stock" && Number(asset.qty) > 0 && Number(asset.livePrice) > 0) {
+    return Math.round(Number(asset.qty) * Number(asset.livePrice));
+  }
   if (asset.category === "FD" && Number(asset.amount) > 0 && Number(asset.rate) > 0 && asset.startDate) {
-    const years = Math.max(0, (Date.now() - new Date(asset.startDate).getTime()) / (1000 * 60 * 60 * 24 * 365.25));
+    const years = calcYearsSince(asset.startDate);
     return Math.round(Number(asset.amount) * Math.pow(1 + Number(asset.rate) / 100 / 4, 4 * years));
   }
-  if (asset.category === "PF / EPF" && Number(asset.amount) > 0 && Number(asset.rate) > 0 && asset.startDate) {
-    const years = Math.max(0, (Date.now() - new Date(asset.startDate).getTime()) / (1000 * 60 * 60 * 24 * 365.25));
-    return Math.round(Number(asset.amount) * Math.pow(1 + Number(asset.rate) / 100, years));
+  if (asset.category === "PF / EPF" && Number(asset.amount) > 0) {
+    const r = Number(asset.rate || 8.25) / 100;
+    const years = asset.startDate ? calcYearsSince(asset.startDate) : 0;
+    const baseGrown = Number(asset.amount) * Math.pow(1 + r, years);
+    const monthly = Number(asset.monthlyContrib || 0);
+    if (monthly > 0 && years > 0) {
+      const months = Math.floor(years * 12);
+      const mr = r / 12;
+      const sipVal = monthly * ((Math.pow(1 + mr, months) - 1) / mr);
+      return Math.round(baseGrown + sipVal);
+    }
+    return Math.round(baseGrown);
   }
-  if (asset.category === "Land / Property" && Number(asset.estimatedValue) > 0) {
-    return Number(asset.estimatedValue);
+  if (asset.category === "Land / Property") {
+    const areaVal = Number(asset.area || 0) * Number(asset.localRate || 0);
+    if (areaVal > 0) return Math.round(areaVal);
+    if (Number(asset.estimatedValue) > 0) return Math.round(Number(asset.estimatedValue));
   }
-  return Number(asset.amount || 0);
+  return Math.round(Number(asset.amount || 0));
+};
+
+const calcLandCagr = (asset, currentVal) => {
+  const cost = Number(asset.amount || 0);
+  const buyYear = Number(asset.purchaseYear || 0);
+  const currentYear = new Date().getFullYear();
+  const yrs = currentYear - buyYear;
+  if (cost <= 0 || buyYear <= 1900 || yrs <= 0 || currentVal <= 0) return null;
+  return (Math.pow(currentVal / cost, 1 / yrs) - 1) * 100;
 };
 
 const NAV_ITEMS = [
@@ -97,8 +130,12 @@ const GUIDE_ITEMS = [
     desc: "Plain-English executive summary of your strengths, leaks, and concentration risk—ready to save or print as a PDF.",
   },
   {
-    term: "Real-Time Gold / FD / PF",
-    desc: "Gold uses approximate per-gram rates by purity; FD compounds quarterly; PF compounds annually from your start date.",
+    term: "Tax Optimizer & CAS X-Ray",
+    desc: "In AI Lab, estimate LTCG/STCG tax liability, flag loss-harvesting candidates, and scan CAMS/KFintech CAS PDFs for overlap.",
+  },
+  {
+    term: "Real-Time Gold / FD / PF / Land",
+    desc: "Gold fetches daily rates (with optional local rate override). FD compounds quarterly; PF compounds annually (default 8.25%) with optional monthly SIP; Land computes CAGR%.",
   },
   {
     term: "Stop-Loss (2×ATR)",
@@ -129,29 +166,55 @@ export default function App() {
   const [shortlist, setShortlist] = useState([]);
   const [indiaList, setIndiaList] = useState([]);
   const [usList, setUsList] = useState([]);
+  const [loadedTabs, setLoadedTabs] = useState({});
   const [uploading, setUploading] = useState(false);
 
   const [selectedSector, setSelectedSector] = useState(null);
   const [selectedGrade, setSelectedGrade] = useState(null);
 
+  // Live Gold Rates from Render backend (with fallback)
+  const [goldRates, setGoldRates] = useState(DEFAULT_GOLD_RATES);
+  const [goldSource, setGoldSource] = useState("default");
+
+  // Multi-profile filter for Wealth tab
+  const [profileFilter, setProfileFilter] = useState("All");
+
   // Real-time Wealth state synced with Firestore onSnapshot
   const [manualAssets, setManualAssets] = useState([]);
+  const [fetchingPrice, setFetchingPrice] = useState(false);
   const [newAsset, setNewAsset] = useState({
+    profile: "Self",
     category: "Gold",
     name: "",
     amount: "",
+    // Gold
     grams: "",
     purity: "22K",
-    rate: "7.0",
+    customRate: "",
+    // Manual Stock
+    symbol: "",
+    qty: "",
+    avgPrice: "",
+    livePrice: "",
+    // FD / PF
+    rate: "8.25",
     startDate: "",
+    maturityDate: "",
+    monthlyContrib: "",
+    // Land
+    purchaseYear: "",
     estimatedValue: "",
+    area: "",
+    areaUnit: "cents",
+    localRate: "",
+    // Note
     request: "",
   });
 
   // Phase 1: What-If Crash & Rebalance Simulator state
-  const [eqShock, setEqShock] = useState(0); // -30% to +30%
-  const [goldShock, setGoldShock] = useState(0); // -20% to +30%
-  const [cashToEq, setCashToEq] = useState(0); // ₹ moved from Cash to Equity
+  const [eqShock, setEqShock] = useState(0);
+  const [goldShock, setGoldShock] = useState(0);
+  const [cashToEq, setCashToEq] = useState(0);
 
   // Guest preview state
   const isGuest = user?.isGuest === true;
@@ -199,8 +262,33 @@ export default function App() {
     return () => unsub();
   }, []);
 
+  // Fetch live daily Gold rates from Render backend
   useEffect(() => {
-    if (!user || user.isGuest || !user.uid) return;
+    if (!user) return;
+    fetch(`${API_BASE}/gold-rate`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && data["24K"] && data["22K"]) {
+          setGoldRates({ "24K": data["24K"], "22K": data["22K"], "18K": data["18K"] });
+          setGoldSource(data.source || "live");
+        }
+      })
+      .catch(() => {});
+  }, [user]);
+
+  // Load Wealth from Firestore for signed-in users, or localStorage for guest
+  useEffect(() => {
+    if (!user) return;
+    if (user.isGuest) {
+      try {
+        const saved = JSON.parse(localStorage.getItem("fl-guest-wealth") || "[]");
+        setManualAssets(Array.isArray(saved) ? saved : []);
+      } catch {
+        setManualAssets([]);
+      }
+      return;
+    }
+    if (!user.uid) return;
     const ref = doc(db, "wealth", user.uid);
     const unsub = onSnapshot(
       ref,
@@ -230,6 +318,27 @@ export default function App() {
     }
   };
 
+  const fetchManualStockPrice = async () => {
+    const sym = newAsset.symbol.trim().toUpperCase();
+    if (!sym) return;
+    setFetchingPrice(true);
+    try {
+      const res = await fetch(`${API_BASE}/price/${encodeURIComponent(sym)}`);
+      if (!res.ok) throw new Error(`No live price found for ${sym}`);
+      const data = await res.json();
+      setNewAsset((prev) => ({
+        ...prev,
+        symbol: data.symbol || sym,
+        name: prev.name || data.symbol || sym,
+        livePrice: String(data.price),
+      }));
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setFetchingPrice(false);
+    }
+  };
+
   useEffect(() => {
     if (!isGuest) {
       setGuestSecondsLeft(null);
@@ -252,12 +361,31 @@ export default function App() {
     return () => clearInterval(id);
   }, [isGuest]);
 
+  // Speed Optimization: Lazy-load screener APIs only when tab is opened
   useEffect(() => {
     if (!user) return;
-    fetch(`${API_BASE}/shortlist`).then((r) => r.json()).then(setShortlist).catch(() => {});
-    fetch(`${API_BASE}/screener/IN`).then((r) => r.json()).then(setIndiaList).catch(() => {});
-    fetch(`${API_BASE}/screener/US`).then((r) => r.json()).then(setUsList).catch(() => {});
-  }, [user]);
+    if (page === "shortlist" && !loadedTabs.shortlist) {
+      fetch(`${API_BASE}/shortlist`)
+        .then((r) => r.json())
+        .then((data) => setShortlist(Array.isArray(data) ? data : []))
+        .catch(() => {});
+      setLoadedTabs((prev) => ({ ...prev, shortlist: true }));
+    }
+    if (page === "india" && !loadedTabs.india) {
+      fetch(`${API_BASE}/screener/IN`)
+        .then((r) => r.json())
+        .then((data) => setIndiaList(Array.isArray(data) ? data : []))
+        .catch(() => {});
+      setLoadedTabs((prev) => ({ ...prev, india: true }));
+    }
+    if (page === "us" && !loadedTabs.us) {
+      fetch(`${API_BASE}/screener/US`)
+        .then((r) => r.json())
+        .then((data) => setUsList(Array.isArray(data) ? data : []))
+        .catch(() => {});
+      setLoadedTabs((prev) => ({ ...prev, us: true }));
+    }
+  }, [page, user, loadedTabs]);
 
   const pieColors =
     theme === "dark"
@@ -281,37 +409,52 @@ export default function App() {
     });
   }, [audit, selectedSector, selectedGrade]);
 
+  // Multi-profile filtered Wealth rows
+  const filteredWealthAssets = useMemo(() => {
+    if (profileFilter === "All") return manualAssets;
+    return manualAssets.filter((a) => (a.profile || "Self") === profileFilter);
+  }, [manualAssets, profileFilter]);
+
   const wealthMetrics = useMemo(() => {
     let invested = 0;
     let current = 0;
     const catMap = {};
-    manualAssets.forEach((a) => {
+
+    // Include uploaded broker holdings in Unified Net Worth Allocation when viewing "All" or "Self"
+    if (audit?.totalValue && (profileFilter === "All" || profileFilter === "Self")) {
+      catMap["Broker Stocks"] = (catMap["Broker Stocks"] || 0) + Number(audit.totalValue || 0);
+    }
+
+    filteredWealthAssets.forEach((a) => {
       const inv = Number(a.amount || 0);
-      const cur = calcCurrentValue(a);
+      const cur = calcCurrentValue(a, goldRates);
       invested += inv;
       current += cur;
       catMap[a.category] = (catMap[a.category] || 0) + cur;
     });
+
+    const brokerVal = profileFilter === "All" || profileFilter === "Self" ? Number(audit?.totalValue || 0) : 0;
+
     return {
       invested,
       current,
       profit: current - invested,
       profitPct: invested > 0 ? ((current - invested) / invested) * 100 : 0,
+      netWorth: current + brokerVal,
       byCategory: Object.entries(catMap).map(([name, value]) => ({ name, value })),
     };
-  }, [manualAssets]);
+  }, [filteredWealthAssets, audit, profileFilter, goldRates]);
 
-  // Unified Buckets for AI Lab (Phase 1 Simulator + Phase 2 Roast/Memo)
   const unifiedBuckets = useMemo(() => {
     let equity = Number(audit?.totalValue || 0);
     let gold = 0;
-    let safe = 0; // PF / EPF + FD
+    let safe = 0;
     let cash = 0;
     let land = 0;
     let other = 0;
 
     manualAssets.forEach((a) => {
-      const cur = calcCurrentValue(a);
+      const cur = calcCurrentValue(a, goldRates);
       if (a.category === "Stock") equity += cur;
       else if (a.category === "Gold") gold += cur;
       else if (a.category === "PF / EPF" || a.category === "FD") safe += cur;
@@ -322,7 +465,7 @@ export default function App() {
 
     const total = equity + gold + safe + cash + land + other;
     return { equity, gold, safe, cash, land, other, total };
-  }, [audit, manualAssets]);
+  }, [audit, manualAssets, goldRates]);
 
   const simResult = useMemo(() => {
     const moved = Math.min(unifiedBuckets.cash, Math.max(0, Number(cashToEq || 0)));
@@ -385,22 +528,65 @@ export default function App() {
 
   const handleAddManualAsset = (e) => {
     e.preventDefault();
-    const amt = Number(newAsset.amount);
-    if (!newAsset.name.trim() || !amt || amt <= 0) return;
+    const isStock = newAsset.category === "Stock";
+    const derivedStockAmt =
+      isStock && Number(newAsset.qty) > 0 && Number(newAsset.avgPrice) > 0
+        ? Number(newAsset.qty) * Number(newAsset.avgPrice)
+        : 0;
+    const amt = Number(newAsset.amount || derivedStockAmt);
+    const label = newAsset.name.trim() || (isStock ? newAsset.symbol.trim().toUpperCase() : "");
+    if (!label || !amt || amt <= 0) return;
+
     const entry = {
       id: Date.now(),
+      profile: newAsset.profile || "Self",
       category: newAsset.category,
-      name: newAsset.name.trim(),
+      name: label,
       amount: amt,
+      // Gold
       grams: newAsset.category === "Gold" ? Number(newAsset.grams || 0) : null,
       purity: newAsset.category === "Gold" ? newAsset.purity : null,
-      rate: newAsset.category === "FD" || newAsset.category === "PF / EPF" ? Number(newAsset.rate || 0) : null,
+      customRate: newAsset.category === "Gold" && Number(newAsset.customRate) > 0 ? Number(newAsset.customRate) : null,
+      // Stock
+      symbol: isStock ? newAsset.symbol.trim().toUpperCase() : null,
+      qty: isStock ? Number(newAsset.qty || 0) : null,
+      avgPrice: isStock ? Number(newAsset.avgPrice || 0) : null,
+      livePrice: isStock ? Number(newAsset.livePrice || 0) : null,
+      // FD / PF
+      rate: newAsset.category === "FD" || newAsset.category === "PF / EPF" ? Number(newAsset.rate || 8.25) : null,
       startDate: newAsset.category === "FD" || newAsset.category === "PF / EPF" ? newAsset.startDate : null,
+      maturityDate: newAsset.category === "FD" ? newAsset.maturityDate : null,
+      monthlyContrib: newAsset.category === "PF / EPF" ? Number(newAsset.monthlyContrib || 0) : null,
+      // Land
+      purchaseYear: newAsset.category === "Land / Property" ? Number(newAsset.purchaseYear || 0) : null,
       estimatedValue: newAsset.category === "Land / Property" ? Number(newAsset.estimatedValue || amt) : null,
+      area: newAsset.category === "Land / Property" ? Number(newAsset.area || 0) : null,
+      areaUnit: newAsset.category === "Land / Property" ? newAsset.areaUnit : null,
+      localRate: newAsset.category === "Land / Property" ? Number(newAsset.localRate || 0) : null,
+      // Note
       request: newAsset.request.trim(),
     };
+
     saveWealthToCloud([entry, ...manualAssets]);
-    setNewAsset({ ...newAsset, name: "", amount: "", grams: "", startDate: "", estimatedValue: "", request: "" });
+    setNewAsset((prev) => ({
+      ...prev,
+      name: "",
+      amount: "",
+      grams: "",
+      customRate: "",
+      symbol: "",
+      qty: "",
+      avgPrice: "",
+      livePrice: "",
+      startDate: "",
+      maturityDate: "",
+      monthlyContrib: "",
+      purchaseYear: "",
+      estimatedValue: "",
+      area: "",
+      localRate: "",
+      request: "",
+    }));
   };
 
   const handleDeleteManualAsset = (id) => {
@@ -589,7 +775,7 @@ export default function App() {
         </div>
 
         <div key={page} className="page-transition">
-          {/* AI LAB: PHASE 1 (CRASH & REBALANCE SIMULATOR) + PHASE 2 (PORTFOLIO ROAST & PDF MEMO) */}
+          {/* AI LAB: PHASE 1 + PHASE 2 + PHASE 3 (TAX) + PHASE 4 (CAS X-RAY) */}
           {page === "ailab" && (
             <div>
               <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
@@ -598,7 +784,7 @@ export default function App() {
                     AI Lab <Sparkles className="w-6 h-6" style={{ color: "var(--accent)" }} />
                   </h1>
                   <p className="text-xs sm:text-sm mt-1" style={{ color: "var(--ink-muted)" }}>
-                    Stress-test your real portfolio and generate a printable executive memo.
+                    Stress-test your real portfolio, optimize taxes, scan CAS overlap, and print an executive memo.
                   </p>
                 </div>
                 <button
@@ -609,7 +795,6 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Phase 1: What-If Simulator */}
               <div className="grid lg:grid-cols-3 gap-4 sm:gap-6 mb-8">
                 <div className="lg:col-span-2 fl-card rounded-3xl p-5 sm:p-6">
                   <h3 className="text-sm font-semibold mb-4">Phase 1 · "What-If" Crash & Rebalance Simulator</h3>
@@ -690,7 +875,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Phase 2: One-Click Portfolio Roast & Executive Memo */}
               <div className="fl-card rounded-3xl p-6 sm:p-8" style={{ borderLeft: "4px solid var(--accent)" }}>
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-5">
                   <div>
@@ -723,6 +907,10 @@ export default function App() {
                   </div>
                 </div>
               </div>
+
+              <div className="print:hidden">
+                <TaxAndCasLab holdings={audit?.holdings || []} />
+              </div>
             </div>
           )}
 
@@ -743,7 +931,7 @@ export default function App() {
                   <p className="text-xs sm:text-sm mt-1 max-w-sm mx-auto" style={{ color: "var(--ink-muted)" }}>
                     Click Upload in the top bar, or jump to{" "}
                     <button onClick={() => setPage("wealth")} className="underline font-medium" style={{ color: "var(--ink)" }}>Wealth</button>{" "}
-                    to track Gold, FD, PF, Cash & Land in real time.
+                    to track Gold, Stocks, FD, PF, Cash & Land in real time.
                   </p>
                 </div>
               ) : (
@@ -809,16 +997,34 @@ export default function App() {
           {/* SMART DYNAMIC WEALTH TRACKER */}
           {page === "wealth" && (
             <div>
-              <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">Wealth Tracker</h1>
-              <p className="text-xs sm:text-sm mt-1.5 mb-6" style={{ color: "var(--ink-muted)" }}>
-                Real-time Firestore sync. Live estimates for Gold (grams/purity), FD compounding, PF accrual, and Land.
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-2">
+                <h1 className="text-2xl sm:text-4xl font-semibold tracking-tight">Wealth Tracker</h1>
+                <div className="inline-flex items-center gap-1 p-1 rounded-full fl-pill-bar">
+                  <Users className="w-3.5 h-3.5 ml-2 mr-1" style={{ color: "var(--accent)" }} />
+                  {["All", ...FAMILY_PROFILES].map((p) => (
+                    <button
+                      key={p}
+                      onClick={() => setProfileFilter(p)}
+                      className={`fl-tab-btn px-3 py-1 rounded-full text-xs font-medium ${profileFilter === p ? "fl-pill-active" : ""}`}
+                    >
+                      {p}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <p className="text-xs sm:text-sm mb-6" style={{ color: "var(--ink-muted)" }}>
+                Real-time Firestore sync · Live Gold rates ({goldSource === "live" ? "Live" : "Ref"}): 24K ₹{goldRates["24K"].toLocaleString("en-IN")}/g · 22K ₹{goldRates["22K"].toLocaleString("en-IN")}/g · 18K ₹{goldRates["18K"].toLocaleString("en-IN")}/g
               </p>
 
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 mb-6">
                 <KpiCard label="Current Wealth" value={`₹${wealthMetrics.current.toLocaleString("en-IN")}`} accent />
-                <KpiCard label="Invested" value={`₹${wealthMetrics.invested.toLocaleString("en-IN")}`} />
-                <KpiCard label="Est. Profit" value={`${wealthMetrics.profit >= 0 ? "+" : ""}₹${wealthMetrics.profit.toLocaleString("en-IN")} (${wealthMetrics.profitPct.toFixed(1)}%)`} color={wealthMetrics.profit >= 0 ? "#10b981" : "var(--accent)"} />
-                <KpiCard label="Total Net Worth" value={`₹${((audit?.totalValue || 0) + wealthMetrics.current).toLocaleString("en-IN")}`} />
+                <KpiCard label="Total Invested" value={`₹${wealthMetrics.invested.toLocaleString("en-IN")}`} />
+                <KpiCard
+                  label="Est. Profit"
+                  value={`${wealthMetrics.profit >= 0 ? "+" : ""}₹${wealthMetrics.profit.toLocaleString("en-IN")} (${wealthMetrics.profitPct.toFixed(1)}%)`}
+                  color={wealthMetrics.profit >= 0 ? "#10b981" : "var(--accent)"}
+                />
+                <KpiCard label="Total Net Worth" value={`₹${wealthMetrics.netWorth.toLocaleString("en-IN")}`} />
               </div>
 
               <form onSubmit={handleAddManualAsset} className="fl-card rounded-3xl p-5 sm:p-6 mb-6">
@@ -826,6 +1032,10 @@ export default function App() {
                   <Plus className="w-4 h-4" style={{ color: "var(--accent)" }} /> Add {newAsset.category}
                 </h3>
                 <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <select value={newAsset.profile} onChange={(e) => setNewAsset({ ...newAsset, profile: e.target.value })} className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)", background: "var(--surface-solid)" }}>
+                    {FAMILY_PROFILES.map((p) => <option key={p} value={p}>{p}</option>)}
+                  </select>
+
                   <select value={newAsset.category} onChange={(e) => setNewAsset({ ...newAsset, category: e.target.value })} className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)", background: "var(--surface-solid)" }}>
                     {ASSET_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
                   </select>
@@ -833,33 +1043,77 @@ export default function App() {
                   <input
                     value={newAsset.name}
                     onChange={(e) => setNewAsset({ ...newAsset, name: e.target.value })}
-                    placeholder={newAsset.category === "Gold" ? "e.g., Gold Coin / Chain" : newAsset.category === "FD" ? "e.g., SBI FD" : newAsset.category === "Land / Property" ? "e.g., Tirunelveli Plot" : "Name / Label"}
+                    placeholder={
+                      newAsset.category === "Gold" ? "e.g., Gold Coin / Chain"
+                        : newAsset.category === "FD" ? "e.g., SBI FD"
+                        : newAsset.category === "Cash / Savings" ? "e.g., HDFC Savings"
+                        : newAsset.category === "Land / Property" ? "e.g., Tirunelveli Plot"
+                        : newAsset.category === "Stock" ? "Company Name (optional)"
+                        : "Name / Label"
+                    }
                     className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
                     style={{ color: "var(--ink)" }}
                   />
 
-                  <input type="number" min="1" value={newAsset.amount} onChange={(e) => setNewAsset({ ...newAsset, amount: e.target.value })} placeholder="Amount invested (₹)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                  <input
+                    type="number"
+                    min="1"
+                    value={newAsset.amount}
+                    onChange={(e) => setNewAsset({ ...newAsset, amount: e.target.value })}
+                    placeholder={newAsset.category === "Land / Property" ? "Purchase Cost (₹)" : newAsset.category === "FD" ? "Principal (₹)" : newAsset.category === "PF / EPF" ? "Current / Opening Balance (₹)" : "Amount invested (₹)"}
+                    className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none"
+                    style={{ color: "var(--ink)" }}
+                  />
 
                   {newAsset.category === "Gold" && (
                     <>
                       <input type="number" step="0.01" min="0.1" value={newAsset.grams} onChange={(e) => setNewAsset({ ...newAsset, grams: e.target.value })} placeholder="Weight (grams)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
                       <select value={newAsset.purity} onChange={(e) => setNewAsset({ ...newAsset, purity: e.target.value })} className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)", background: "var(--surface-solid)" }}>
-                        <option value="22K">22K (~₹{GOLD_RATES_PER_GRAM["22K"]}/g)</option>
-                        <option value="24K">24K (~₹{GOLD_RATES_PER_GRAM["24K"]}/g)</option>
-                        <option value="18K">18K (~₹{GOLD_RATES_PER_GRAM["18K"]}/g)</option>
+                        <option value="22K">22K (₹{goldRates["22K"]}/g)</option>
+                        <option value="24K">24K (₹{goldRates["24K"]}/g)</option>
+                        <option value="18K">18K (₹{goldRates["18K"]}/g)</option>
                       </select>
+                      <input type="number" min="1" value={newAsset.customRate} onChange={(e) => setNewAsset({ ...newAsset, customRate: e.target.value })} placeholder="Override rate ₹/g (optional)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
                     </>
                   )}
 
-                  {(newAsset.category === "FD" || newAsset.category === "PF / EPF") && (
+                  {newAsset.category === "Stock" && (
+                    <>
+                      <div className="flex gap-2">
+                        <input value={newAsset.symbol} onChange={(e) => setNewAsset({ ...newAsset, symbol: e.target.value.toUpperCase() })} placeholder="NSE Symbol (e.g. BEL)" className="w-full px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                        <button type="button" onClick={fetchManualStockPrice} disabled={fetchingPrice} title="Fetch live price" className="px-3 rounded-2xl fl-pill-active text-xs font-semibold inline-flex items-center gap-1">
+                          <RefreshCw className={`w-3.5 h-3.5 ${fetchingPrice ? "animate-spin" : ""}`} />
+                        </button>
+                      </div>
+                      <input type="number" step="0.01" min="0.01" value={newAsset.qty} onChange={(e) => setNewAsset({ ...newAsset, qty: e.target.value })} placeholder="Qty" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                      <input type="number" step="0.01" min="0.01" value={newAsset.avgPrice} onChange={(e) => setNewAsset({ ...newAsset, avgPrice: e.target.value })} placeholder="Avg Buy Price (₹)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                      <input type="number" step="0.01" min="0.01" value={newAsset.livePrice} onChange={(e) => setNewAsset({ ...newAsset, livePrice: e.target.value })} placeholder="Live Price (auto)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                    </>
+                  )}
+
+                  {newAsset.category === "FD" && (
                     <>
                       <input type="number" step="0.05" value={newAsset.rate} onChange={(e) => setNewAsset({ ...newAsset, rate: e.target.value })} placeholder="Interest rate (% p.a.)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
-                      <input type="date" value={newAsset.startDate} onChange={(e) => setNewAsset({ ...newAsset, startDate: e.target.value })} className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                      <input type="date" value={newAsset.startDate} onChange={(e) => setNewAsset({ ...newAsset, startDate: e.target.value })} title="Start Date" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                      <input type="date" value={newAsset.maturityDate} onChange={(e) => setNewAsset({ ...newAsset, maturityDate: e.target.value })} title="Maturity Date (optional)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                    </>
+                  )}
+
+                  {newAsset.category === "PF / EPF" && (
+                    <>
+                      <input type="number" step="0.05" value={newAsset.rate} onChange={(e) => setNewAsset({ ...newAsset, rate: e.target.value })} placeholder="Rate % (default 8.25%)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                      <input type="date" value={newAsset.startDate} onChange={(e) => setNewAsset({ ...newAsset, startDate: e.target.value })} title="Start Date" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                      <input type="number" min="0" value={newAsset.monthlyContrib} onChange={(e) => setNewAsset({ ...newAsset, monthlyContrib: e.target.value })} placeholder="Monthly contrib. ₹ (optional)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
                     </>
                   )}
 
                   {newAsset.category === "Land / Property" && (
-                    <input type="number" min="1" value={newAsset.estimatedValue} onChange={(e) => setNewAsset({ ...newAsset, estimatedValue: e.target.value })} placeholder="Est. current value (₹)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                    <>
+                      <input type="number" min="1950" max="2026" value={newAsset.purchaseYear} onChange={(e) => setNewAsset({ ...newAsset, purchaseYear: e.target.value })} placeholder="Purchase Year (e.g. 2020)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                      <input type="number" min="1" value={newAsset.estimatedValue} onChange={(e) => setNewAsset({ ...newAsset, estimatedValue: e.target.value })} placeholder="Est. current value (₹)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                      <input type="number" step="0.01" min="0" value={newAsset.area} onChange={(e) => setNewAsset({ ...newAsset, area: e.target.value })} placeholder="Area (cents / sq.ft, opt.)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                      <input type="number" min="0" value={newAsset.localRate} onChange={(e) => setNewAsset({ ...newAsset, localRate: e.target.value })} placeholder="Local rate / unit (opt.)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
+                    </>
                   )}
 
                   <input value={newAsset.request} onChange={(e) => setNewAsset({ ...newAsset, request: e.target.value })} placeholder="Note (optional)" className="px-3.5 py-2.5 rounded-2xl fl-pill-bar text-sm focus:outline-none" style={{ color: "var(--ink)" }} />
@@ -867,8 +1121,8 @@ export default function App() {
 
                 {newAsset.category === "Gold" && Number(newAsset.grams) > 0 && Number(newAsset.amount) > 0 && (
                   <div className="mt-3 text-xs" style={{ color: "var(--ink-secondary)" }}>
-                    Estimated live value: <strong>₹{calcCurrentValue(newAsset).toLocaleString("en-IN")}</strong>{" "}
-                    (Est. P&L: <strong style={{ color: calcCurrentValue(newAsset) - Number(newAsset.amount) >= 0 ? "#10b981" : "var(--accent)" }}>₹{(calcCurrentValue(newAsset) - Number(newAsset.amount)).toLocaleString("en-IN")}</strong>)
+                    Estimated live value: <strong>₹{calcCurrentValue(newAsset, goldRates).toLocaleString("en-IN")}</strong>{" "}
+                    (Est. P&L: <strong style={{ color: calcCurrentValue(newAsset, goldRates) - Number(newAsset.amount) >= 0 ? "#10b981" : "var(--accent)" }}>₹{(calcCurrentValue(newAsset, goldRates) - Number(newAsset.amount)).toLocaleString("en-IN")}</strong>)
                   </div>
                 )}
 
@@ -879,9 +1133,9 @@ export default function App() {
 
               <div className="grid lg:grid-cols-3 gap-4 sm:gap-6">
                 <div className="fl-card rounded-3xl p-5 sm:p-6">
-                  <h3 className="text-sm font-semibold mb-4">Allocation by Type</h3>
+                  <h3 className="text-sm font-semibold mb-4">Unified Net Worth Allocation</h3>
                   {wealthMetrics.byCategory.length === 0 ? (
-                    <p className="text-xs py-12 text-center" style={{ color: "var(--ink-muted)" }}>Add an entry above to see your mix.</p>
+                    <p className="text-xs py-12 text-center" style={{ color: "var(--ink-muted)" }}>Upload holdings or add an entry above to see your mix.</p>
                   ) : (
                     <div className="h-52">
                       <ResponsiveContainer width="100%" height="100%">
@@ -897,35 +1151,52 @@ export default function App() {
                 </div>
 
                 <div className="lg:col-span-2 fl-card rounded-3xl p-5 sm:p-6 overflow-x-auto">
-                  <h3 className="text-sm font-semibold mb-4">Your Real-Time Entries ({manualAssets.length})</h3>
-                  {manualAssets.length === 0 ? (
+                  <h3 className="text-sm font-semibold mb-4">
+                    Your Real-Time Entries ({filteredWealthAssets.length}){profileFilter !== "All" ? ` · ${profileFilter}` : ""}
+                  </h3>
+                  {filteredWealthAssets.length === 0 ? (
                     <p className="text-xs py-12 text-center" style={{ color: "var(--ink-muted)" }}>No investments added yet.</p>
                   ) : (
-                    <table className="w-full text-xs sm:text-sm min-w-[500px]">
+                    <table className="w-full text-xs sm:text-sm min-w-[540px]">
                       <thead>
                         <tr className="text-[11px] uppercase tracking-wider text-left" style={{ color: "var(--ink-muted)", borderBottom: "1px solid var(--border)" }}>
                           <th className="pb-2.5 font-medium">Type</th>
                           <th className="pb-2.5 font-medium">Name</th>
                           <th className="pb-2.5 text-right font-medium">Invested</th>
                           <th className="pb-2.5 text-right font-medium">Current</th>
-                          <th className="pb-2.5 text-right font-medium">Profit</th>
+                          <th className="pb-2.5 text-right font-medium">Profit / Loss</th>
                           <th className="pb-2.5 text-right font-medium" />
                         </tr>
                       </thead>
                       <tbody>
-                        {manualAssets.map((item) => {
+                        {filteredWealthAssets.map((item) => {
                           const inv = Number(item.amount || 0);
-                          const cur = calcCurrentValue(item);
+                          const cur = calcCurrentValue(item, goldRates);
                           const prof = cur - inv;
                           const pct = inv > 0 ? (prof / inv) * 100 : 0;
+                          const cagr = item.category === "Land / Property" ? calcLandCagr(item, cur) : null;
                           return (
                             <tr key={item.id} style={{ borderBottom: "1px solid var(--border)" }}>
-                              <td className="py-3 text-xs font-medium" style={{ color: "var(--accent)" }}>{item.category}</td>
-                              <td className="py-3 font-semibold">{item.name}{item.grams ? <span className="ml-1 text-[11px]" style={{ color: "var(--ink-muted)" }}>({item.grams}g {item.purity})</span> : null}</td>
+                              <td className="py-3 text-xs font-medium" style={{ color: "var(--accent)" }}>
+                                {item.category}
+                                <div className="text-[10px]" style={{ color: "var(--ink-muted)" }}>{item.profile || "Self"}</div>
+                              </td>
+                              <td className="py-3 font-semibold">
+                                {item.name}
+                                {item.grams ? <span className="ml-1 text-[11px]" style={{ color: "var(--ink-muted)" }}>({item.grams}g {item.purity})</span> : null}
+                                {item.category === "Stock" && item.qty ? <span className="ml-1 text-[11px]" style={{ color: "var(--ink-muted)" }}>({item.qty} qty)</span> : null}
+                                {cagr !== null ? <span className="ml-1 text-[11px]" style={{ color: "#10b981" }}>({cagr.toFixed(1)}% CAGR)</span> : null}
+                              </td>
                               <td className="py-3 text-right" style={{ color: "var(--ink-muted)" }}>₹{inv.toLocaleString("en-IN")}</td>
                               <td className="py-3 text-right font-semibold">₹{cur.toLocaleString("en-IN")}</td>
-                              <td className="py-3 text-right font-semibold" style={{ color: prof >= 0 ? "#10b981" : "var(--accent)" }}>{prof >= 0 ? "+" : ""}₹{prof.toLocaleString("en-IN")} ({pct.toFixed(1)}%)</td>
-                              <td className="py-3 text-right"><button onClick={() => handleDeleteManualAsset(item.id)} aria-label="Delete" className="p-1.5 rounded-full hover:opacity-70" style={{ color: "var(--ink-muted)" }}><Trash2 className="w-3.5 h-3.5" /></button></td>
+                              <td className="py-3 text-right font-semibold" style={{ color: prof >= 0 ? "#10b981" : "var(--accent)" }}>
+                                {prof >= 0 ? "+" : ""}₹{prof.toLocaleString("en-IN")} ({pct.toFixed(1)}%)
+                              </td>
+                              <td className="py-3 text-right">
+                                <button onClick={() => handleDeleteManualAsset(item.id)} aria-label="Delete" className="p-1.5 rounded-full hover:opacity-70" style={{ color: "var(--ink-muted)" }}>
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
                             </tr>
                           );
                         })}

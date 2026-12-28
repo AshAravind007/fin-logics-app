@@ -388,3 +388,55 @@ def get_forecast(market: str, symbol: str):
         "series": series,
         "horizons": horizons,
     }
+
+    from cachetools import TTLCache
+import yfinance as yf
+
+# 1-hour cache for live gold rates & 10-min cache for stock prices
+gold_cache = TTLCache(maxsize=4, ttl=3600)
+price_cache = TTLCache(maxsize=256, ttl=600)
+
+FALLBACK_GOLD_RATES = {"24K": 12726, "22K": 11665, "18K": 9545}
+
+@app.get("/api/gold-rate")
+async def get_live_gold_rate():
+    if "rates" in gold_cache:
+        return gold_cache["rates"]
+    try:
+        # Gold Futures (USD/oz) * USD/INR -> INR per gram
+        gold_hist = yf.Ticker("GC=F").history(period="5d")
+        inr_hist = yf.Ticker("INR=X").history(period="5d")
+        if not gold_hist.empty and not inr_hist.empty:
+            usd_per_oz = float(gold_hist["Close"].iloc[-1])
+            usd_inr = float(inr_hist["Close"].iloc[-1])
+            # 1 troy oz = 31.1034768 grams
+            inr_per_gram_24k = round((usd_per_oz * usd_inr) / 31.1034768)
+            rates = {
+                "24K": inr_per_gram_24k,
+                "22K": round(inr_per_gram_24k * (22 / 24)),
+                "18K": round(inr_per_gram_24k * (18 / 24)),
+                "source": "live",
+            }
+            gold_cache["rates"] = rates
+            return rates
+    except Exception:
+        pass
+    return {**FALLBACK_GOLD_RATES, "source": "fallback"}
+
+
+@app.get("/api/price/{symbol}")
+async def get_live_stock_price(symbol: str):
+    clean = symbol.strip().upper().replace("NSE:", "").replace("BSE:", "")
+    ticker = clean if (clean.endswith(".NS") or clean.endswith(".BO")) else f"{clean}.NS"
+    if ticker in price_cache:
+        return price_cache[ticker]
+    try:
+        hist = yf.Ticker(ticker).history(period="5d")
+        if not hist.empty:
+            price = round(float(hist["Close"].iloc[-1]), 2)
+            result = {"symbol": clean, "ticker": ticker, "price": price}
+            price_cache[ticker] = result
+            return result
+    except Exception:
+        pass
+    raise HTTPException(status_code=404, detail=f"Could not fetch live price for {clean}")

@@ -5,3 +5,6 @@ pandas
 numpy
 yfinance
 openpyxl
+pdfplumber
+casparser
+cachetools
